@@ -68,7 +68,7 @@ juce_add_plugin(ArpsEuclidya
     # manufacturer code. Allocated plugin codes are tracked in the ecosystem plan.
     PLUGIN_MANUFACTURER_CODE Chlk
     PLUGIN_CODE ArpE
-    VERSION "0.1.0"
+    VERSION "${PROJECT_VERSION}"
     JUCER_VERSION "7.0.5"
     PRODUCT_NAME "Arps Euclidya"
     BUNDLE_ID "com.ChalkWalkMusic.ArpsEuclidya"

@@ -39,9 +39,24 @@ Traditional arpeggiators are often limited to linear patterns and fixed rhythmic
 * **Native MPE Support**: Comprehensive support for per-note expression (Pitch, Pressure, Timbre) across the modular chain. See the [MPE Setup Guide](https://github.com/chalkwalk/arps-euclidya/wiki/8_MPE_Setup) for DAW configuration.
 * **Microtonal & Tuning-Aware Quantization**: Load Scala/KBM tuning files and the Quantizer node automatically adapts — its step grid resizes to match the tuning's step count, harmonic-proximity shading highlights consonant intervals, and custom scales can be authored and saved per tuning.
 
+## Downloads & Installation
+
+Prebuilt **VST3**, **CLAP** *(recommended)*, **AU** *(macOS)*, and **Standalone** binaries are published on the [GitHub Releases](https://github.com/chalkwalk/arps-euclidya/releases) page:
+
+| Format | Linux (`tar.gz`) | macOS (`Universal zip`) | Windows (`x64 zip`) |
+|--------|------------------|-------------------------|---------------------|
+| **VST3** | `~/.vst3/` | `~/Library/Audio/Plug-Ins/VST3/` | `C:\Program Files\Common Files\VST3\` |
+| **CLAP** | `~/.clap/` | `~/Library/Audio/Plug-Ins/CLAP/` | `C:\Program Files\Common Files\CLAP\` |
+| **AU** | — | `~/Library/Audio/Plug-Ins/Components/` | — |
+| **Standalone** | run `./Arps Euclidya` | `/Applications/` | run `Arps Euclidya.exe` |
+
+> **Note (unsigned binaries):** Release builds are currently unsigned/unnotarized.
+> - **macOS:** Bundles are ad-hoc signed. If Gatekeeper blocks loading them, run `xattr -cr` on each copied bundle (exact commands are in `INSTALL.txt` inside the archive).
+> - **Windows:** If SmartScreen warns on launching `Arps Euclidya.exe`, click *More info → Run anyway*.
+
 ## Build Instructions
 
-Arps Euclidya is built using **CMake** (3.22+) and requires a C++17 compliant compiler.
+Arps Euclidya is built using **CMake** (3.22+) and requires a C++20 compliant compiler.
 
 ### Standard Build Workflow
 
@@ -74,16 +89,16 @@ The build process will generate:
 * **VST3 Plugin**
 * **CLAP Plugin** (using the juce-clap-extensions) — *Recommended for Bitwig, Reaper, Studio One, FL Studio, and other CLAP-supporting DAWs.*
 
-## Installation (Linux)
+## Installation (Linux, from source build)
 
-To install the plugins, you can copy or symlink the build artifacts into your system's standard folders.
+To install the plugins from a local build, you can copy or symlink the build artifacts into your system's standard folders (replace `Debug` with `Release` for release builds):
 
 ### VST3
 
 Copy or link the `.vst3` bundle to `~/.vst3/`:
 
 ```bash
-ln -s $(pwd)/src/ArpsEuclidya_artefacts/VST3/"Arps Euclidya.vst3" ~/.vst3/
+ln -s $(pwd)/src/ArpsEuclidya_artefacts/Debug/VST3/"Arps Euclidya.vst3" ~/.vst3/
 ```
 
 ### CLAP
@@ -91,7 +106,7 @@ ln -s $(pwd)/src/ArpsEuclidya_artefacts/VST3/"Arps Euclidya.vst3" ~/.vst3/
 Copy or link the `.clap` file to `~/.clap/`:
 
 ```bash
-ln -s $(pwd)/src/ArpsEuclidya_artefacts/CLAP/"Arps Euclidya.clap" ~/.clap/
+ln -s $(pwd)/src/ArpsEuclidya_artefacts/Debug/CLAP/"Arps Euclidya.clap" ~/.clap/
 ```
 
 ## Credits & License
