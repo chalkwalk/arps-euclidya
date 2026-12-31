@@ -8,6 +8,7 @@ endif()
 set(ARPS_CORE_SOURCES
     AllNotesNode/AllNotesNode.cpp
     AlgorithmicModulatorNode/AlgorithmicModulatorNode.cpp
+    BuiltInSynth/BuiltInSynth.cpp
     AndNode/AndNode.cpp
     OrNode/OrNode.cpp
     XorNode/XorNode.cpp
@@ -84,6 +85,7 @@ target_sources(ArpsEuclidya
         AlgorithmicModulatorNode/AlgorithmicModulatorNodeEditor.cpp
         AppSettings.cpp
         ArpsLookAndFeel.cpp
+        BuiltInSynth/BuiltInSynthPanel.cpp
         CableRenderer.cpp
         CanvasCamera.cpp
         GraphCanvas.cpp
@@ -201,6 +203,7 @@ target_link_libraries(ArpsEuclidya
     PRIVATE
         chalkwalk::music
         chalkwalk::seed
+        chalkwalk::dsp
         NodeLayoutData
         FactoryPatchData
         FactoryTuningData

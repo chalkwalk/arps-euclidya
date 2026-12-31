@@ -30,6 +30,7 @@ class ArpsEuclidyaEditor;
 #pragma clang diagnostic pop
 #endif
 
+#include "BuiltInSynth/BuiltInSynth.h"
 #include "ClockManager.h"
 #include "GraphEngine.h"
 #include "NoteExpressionManager.h"
@@ -90,6 +91,9 @@ class ArpsEuclidyaProcessor
   NoteExpressionManager &getNoteExpressionManager() {
     return noteExpressionManager;
   }
+
+  // Standalone-only built-in MPE synth (nullptr in plugin mode).
+  BuiltInSynth *getBuiltInSynth() { return builtInSynth.get(); }
 
   // CLAP Extensions
   bool supportsNoteExpressions() override;
@@ -212,10 +216,14 @@ class ArpsEuclidyaProcessor
   };
   void writeStateToXml(juce::XmlElement &root, const StateWriteOptions &opts);
   uint32_t computeBipolarMask() const;
+  static BusesProperties makeBusesProperties();
 
   TuningTable activeTuning;
   juce::String activeSclRelPath;
   juce::String activeKbmRelPath;
+
+  // Standalone-only built-in synth post-processor (nullptr in plugin mode).
+  std::unique_ptr<BuiltInSynth> builtInSynth;
 
   // Active notes harvested from removed/replaced MidiOutNodes; drained on the
   // next audio callback to prevent stuck notes. Guarded by graphLock.

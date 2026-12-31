@@ -93,11 +93,17 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
   addAndMakeVisible(patchBrowser);
   addAndMakeVisible(tuningPanel);
 
-  // Standalone Transport (Only if running as standalone app)
+  // Standalone Transport & Built-In Synth (only if running as standalone app)
   if (juce::PluginHostType::getPluginLoadedAs() ==
       juce::AudioProcessor::wrapperType_Standalone) {
     transportBar = std::make_unique<TransportBar>(audioProcessor.clockManager);
     addAndMakeVisible(transportBar.get());
+
+    if (auto *synth = audioProcessor.getBuiltInSynth()) {
+      synthPanel = std::make_unique<BuiltInSynthPanel>(*synth);
+      synthPanel->onHeightChanged = [this]() { resized(); };
+      addAndMakeVisible(synthPanel.get());
+    }
   }
 
   // Setup Graph Canvas
@@ -431,6 +437,12 @@ void ArpsEuclidyaEditor::resized() {
   clearNotesButton.setBounds(clearBtnBounds);
 
   midiKeyboard.setBounds(bottomBounds.reduced(4));
+
+  // Standalone Built-in Synth strip above the keyboard
+  if (synthPanel != nullptr) {
+    auto synthBounds = bounds.removeFromBottom(synthPanel->getPreferredHeight());
+    synthPanel->setBounds(synthBounds);
+  }
 
   // Left Library
   int sidebarWidth = isSidebarExpanded ? 180 : 0;

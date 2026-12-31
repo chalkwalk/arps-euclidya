@@ -57,6 +57,15 @@ chalkwalk_add_library(music libs/music)
 # ---------------------------------------------------------------------------
 chalkwalk_add_library(seed libs/seed)
 
+# ---------------------------------------------------------------------------
+# chalkwalk-dsp -- audio DSP primitives, JUCE-free.
+# Submodule: https://github.com/chalkwalk/chalkwalk-dsp (MIT).
+#
+# Supplies band-limited oscillators (PolyBlep), Cytomic Svf, OnePole, Denormal,
+# and SoftCeiling for the standalone-only BuiltInSynth (Issue #41).
+# ---------------------------------------------------------------------------
+chalkwalk_add_library(dsp libs/dsp)
+
 add_subdirectory(src)
 
 if(ARPS_BUILD_TESTS)

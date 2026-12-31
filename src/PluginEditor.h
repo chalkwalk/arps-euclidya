@@ -4,6 +4,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include "ArpsLookAndFeel.h"
+#include "BuiltInSynth/BuiltInSynthPanel.h"
 #include "GraphCanvas.h"
 #include "MacroColours.h"
 #include "MacroParameter.h"
@@ -56,6 +57,9 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
 
   // Standalone Transport
   std::unique_ptr<TransportBar> transportBar;
+
+  // Standalone Built-in Synth panel
+  std::unique_ptr<BuiltInSynthPanel> synthPanel;
 
   // Macros
   class MacroControl : public juce::Component {

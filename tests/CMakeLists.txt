@@ -1,8 +1,10 @@
-include(FetchContent)
-FetchContent_Declare(Catch2
-    GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-    GIT_TAG v3.7.1)
-FetchContent_MakeAvailable(Catch2)
+if(NOT TARGET Catch2::Catch2WithMain)
+    include(FetchContent)
+    FetchContent_Declare(Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG v3.7.1)
+    FetchContent_MakeAvailable(Catch2)
+endif()
 
 # Prevent Catch2 headers from tripping -Werror on our strict flags.
 get_target_property(_c2inc Catch2 INTERFACE_INCLUDE_DIRECTORIES)
@@ -31,7 +33,8 @@ target_sources(ArpsTests PRIVATE
     TestNodeRegistry.cpp
     TestClockManager.cpp
     TestMidiOutTransport.cpp
-    TestReleaseRegressions.cpp)
+    TestReleaseRegressions.cpp
+    TestBuiltInSynth.cpp)
 
 target_include_directories(ArpsTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
@@ -44,6 +47,7 @@ target_compile_definitions(ArpsTests PRIVATE
 target_link_libraries(ArpsTests PRIVATE
     chalkwalk::music
     chalkwalk::seed
+    chalkwalk::dsp
     NodeLayoutData
     FactoryScaleData
     juce::juce_audio_utils

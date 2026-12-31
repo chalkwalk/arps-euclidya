@@ -13,9 +13,23 @@ namespace FactoryPatches {
 extern const char *getNamedResource(const char *name, int &size);
 }
 
+juce::AudioProcessor::BusesProperties
+ArpsEuclidyaProcessor::makeBusesProperties() {
+  if (juce::PluginHostType::getPluginLoadedAs() ==
+      juce::AudioProcessor::wrapperType_Standalone) {
+    return BusesProperties().withOutput("Output",
+                                        juce::AudioChannelSet::stereo(), true);
+  }
+  return BusesProperties();  // Pure MIDI effect (0 audio buses) in plugin mode
+}
+
 ArpsEuclidyaProcessor::ArpsEuclidyaProcessor()
-    : AudioProcessor(BusesProperties()),  // No audio channels for MIDI effect
+    : AudioProcessor(makeBusesProperties()),
       apvts(*this, nullptr, "Parameters", createParameterLayout()) {
+  if (juce::PluginHostType::getPluginLoadedAs() ==
+      juce::AudioProcessor::wrapperType_Standalone) {
+    builtInSynth = std::make_unique<BuiltInSynth>();
+  }
   // Fetch raw parameter pointers and MacroParameter* for RT thread
   for (int i = 0; i < 32; ++i) {
     macros[(size_t)i] =
@@ -134,11 +148,16 @@ void ArpsEuclidyaProcessor::changeProgramName(int index,
 //==============================================================================
 void ArpsEuclidyaProcessor::prepareToPlay(double sampleRate,
                                           int samplesPerBlock) {
-  juce::ignoreUnused(sampleRate, samplesPerBlock);
   outboundClapEvents.reserve(512);
+  if (builtInSynth != nullptr) {
+    builtInSynth->prepareToPlay(sampleRate, samplesPerBlock);
+  }
 }
 
 void ArpsEuclidyaProcessor::releaseResources() {
+  if (builtInSynth != nullptr) {
+    builtInSynth->allNotesOff();
+  }
   const juce::ScopedLock sl(graphLock);
   for (auto *outNode : graphEngine.getMidiOutNodes()) {
     auto drained = outNode->drainPlayingNotes();
@@ -150,10 +169,18 @@ void ArpsEuclidyaProcessor::releaseResources() {
 
 bool ArpsEuclidyaProcessor::isBusesLayoutSupported(
     const BusesLayout &layouts) const {
-  // MIDI effect without audio in/out
-  return !(
-      layouts.getMainInputChannelSet() != juce::AudioChannelSet::disabled() ||
-      layouts.getMainOutputChannelSet() != juce::AudioChannelSet::disabled());
+  if (layouts.getMainInputChannelSet() != juce::AudioChannelSet::disabled()) {
+    return false;
+  }
+  if (juce::PluginHostType::getPluginLoadedAs() ==
+      juce::AudioProcessor::wrapperType_Standalone) {
+    const auto out = layouts.getMainOutputChannelSet();
+    return out == juce::AudioChannelSet::stereo() ||
+           out == juce::AudioChannelSet::mono() ||
+           out == juce::AudioChannelSet::disabled();
+  }
+  // Plugin mode: pure MIDI effect without audio output
+  return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::disabled();
 }
 
 void ArpsEuclidyaProcessor::handleNoteOnEvent(const clap_event_note_t *event) {
@@ -304,6 +331,7 @@ void ArpsEuclidyaProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     }
   }
 
+  bool mpeShared = false;
   {
     const juce::ScopedLock sl(graphLock);
 
@@ -446,13 +474,23 @@ void ArpsEuclidyaProcessor::processBlock(juce::AudioBuffer<float> &buffer,
       orphanedPlayingNotes.clear();
     }
 
+    mpeShared = !activeTuning.isIdentity();
     for (const auto &outNode : graphEngine.getMidiOutNodes()) {
+      if (outNode->channelMode == 1) {
+        mpeShared = true;
+      }
       if (outNode->bypassed) {
         outNode->flushAndSilence(collector);
       } else {
         outNode->generateOutput(collector, numSamples, globalNoteIDCounter);
       }
     }
+  }
+
+  // Standalone-only built-in synth renders outgoing MIDI into audio buffer.
+  if (builtInSynth != nullptr && buffer.getNumChannels() > 0) {
+    builtInSynth->renderBlock(buffer, midiMessages, clockManager.getBPM(),
+                              mpeShared);
   }
 
   // Log the *output* MIDI to the UI FIFO using the user's out-of-band edit
@@ -505,6 +543,9 @@ void ArpsEuclidyaProcessor::writeStateToXml(juce::XmlElement &root,
     root.setAttribute("standaloneLoopEnabled", clockManager.isLoopEnabled());
     root.setAttribute("standaloneLoopStart", clockManager.getLoopStartPpq());
     root.setAttribute("standaloneLoopEnd", clockManager.getLoopEndPpq());
+    if (builtInSynth != nullptr) {
+      builtInSynth->saveState(&root);
+    }
   }
 
   // APVTS macro values
@@ -663,6 +704,9 @@ void ArpsEuclidyaProcessor::loadFromXml(juce::XmlElement *xmlState) {
     if (loopEnd > loopStart)
       clockManager.setLoopRange(loopStart, loopEnd);
     clockManager.setLoopEnabled(loopEnabled);
+    if (builtInSynth != nullptr) {
+      builtInSynth->loadState(xmlState);
+    }
   }
 
   // Restore APVTS Macros
