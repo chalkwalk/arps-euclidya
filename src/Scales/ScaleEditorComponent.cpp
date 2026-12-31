@@ -34,11 +34,11 @@ int ScaleEditorComponent::cellAtPoint(juce::Point<int> p) const {
 void ScaleEditorComponent::paint(juce::Graphics &g) {
   g.fillAll(juce::Colour(0xff1a1a1a));
 
-  const int steps = node.stepsPerOctave.load();
+  const int steps = std::clamp(node.stepsPerOctave.load(), 0, 64);
   if (steps <= 0) {
     return;
   }
-  const uint32_t mask = node.stepMaskBits.load();
+  const uint64_t mask = node.stepMaskBits.load();
   const TuningTable *tuning = node.getActiveTuning();
 
   auto area = gridArea();
@@ -51,7 +51,7 @@ void ScaleEditorComponent::paint(juce::Graphics &g) {
                                            cellW - 2.0f, cellH - 2.0f);
 
     float score = HarmonicAnalysis::scoreStep(tuning, steps, 0, i);
-    bool active = (mask >> i) & 1u;
+    bool active = ((mask >> static_cast<unsigned>(i)) & 1ULL) != 0ULL;
     bool hovered = (i == hoveredCell);
 
     // Inactive background: warm amber tint scaled by consonance (clearly readable)
@@ -108,16 +108,19 @@ void ScaleEditorComponent::resized() {
 
 void ScaleEditorComponent::mouseDown(const juce::MouseEvent &e) {
   int cell = cellAtPoint(e.getPosition());
-  if (cell < 0) {
+  if (cell < 0 || cell >= 64) {
     return;
   }
-  uint32_t mask = node.stepMaskBits.load();
-  mask ^= (1u << cell);
+  uint64_t mask = node.stepMaskBits.load();
+  mask ^= (1ULL << static_cast<unsigned>(cell));
   node.stepMaskBits.store(mask);
   // Clear the named scale — mask is now a custom edit.
   // Do NOT call parameterChanged(): that reloads stepMaskBits from the library,
   // which would immediately undo the toggle.
   node.selectedScaleName = "Custom";
+  if (node.onNodeDirtied) {
+    node.onNodeDirtied();
+  }
   repaint();
 }
 
@@ -137,7 +140,7 @@ void ScaleEditorComponent::mouseExit(const juce::MouseEvent & /*e*/) {
 }
 
 void ScaleEditorComponent::timerCallback() {
-  const uint32_t mask = node.stepMaskBits.load();
+  const uint64_t mask = node.stepMaskBits.load();
   const int steps = node.stepsPerOctave.load();
   if (mask != lastKnownMask || steps != lastKnownSteps) {
     lastKnownMask = mask;
@@ -152,25 +155,27 @@ void ScaleEditorComponent::saveAs() {
   dialog->addTextEditor("name", node.selectedScaleName);
   dialog->addButton("Save", 1);
   dialog->addButton("Cancel", 0);
+  juce::Component::SafePointer<ScaleEditorComponent> safeThis(this);
   dialog->enterModalState(
       true,
-      juce::ModalCallbackFunction::create([this, dialog](int result) {
-        if (result == 1) {
+      juce::ModalCallbackFunction::create([safeThis, dialog](int result) {
+        if (result == 1 && safeThis != nullptr) {
           juce::String name = dialog->getTextEditorContents("name").trim();
           if (name.isNotEmpty()) {
-            const TuningTable *tuning = node.getActiveTuning();
+            const TuningTable *tuning = safeThis->node.getActiveTuning();
             juce::String tuningName = tuning ? tuning->name : "";
-            const int steps = node.stepsPerOctave.load();
-            const uint32_t bits = node.stepMaskBits.load();
+            const int steps = std::clamp(safeThis->node.stepsPerOctave.load(), 1, 64);
+            const uint64_t bits = safeThis->node.stepMaskBits.load();
             Scale scale;
             scale.name = name;
             scale.tuningName = tuningName;
             for (int i = 0; i < steps; ++i) {
-              scale.stepMask.push_back((bits >> i) & 1u);
+              scale.stepMask.push_back(
+                  ((bits >> static_cast<unsigned>(i)) & 1ULL) != 0ULL);
             }
             ScaleLibrary::getInstance().saveUserScale(scale);
-            node.selectedScaleName = name;
-            repaint();
+            safeThis->node.selectedScaleName = name;
+            safeThis->repaint();
           }
         }
       }),

@@ -7,7 +7,7 @@ class QuantizerNode;
 class ScaleEditorComponent : public juce::Component, private juce::Timer {
  public:
   explicit ScaleEditorComponent(QuantizerNode &node);
-  ~ScaleEditorComponent() override = default;
+  ~ScaleEditorComponent() override { stopTimer(); }
 
   void paint(juce::Graphics &g) override;
   void resized() override;
@@ -23,7 +23,7 @@ class ScaleEditorComponent : public juce::Component, private juce::Timer {
   juce::TextButton saveAsButton{"Save as..."};
 
   int hoveredCell = -1;
-  uint32_t lastKnownMask = 0;
+  uint64_t lastKnownMask = 0;
   int lastKnownSteps = 0;
 
   [[nodiscard]] juce::Rectangle<int> gridArea() const;

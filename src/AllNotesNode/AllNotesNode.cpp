@@ -45,8 +45,8 @@ void AllNotesNode::process() {
     if (currentNote <= 127) {
       HeldNote hn;
       hn.noteNumber = currentNote;
-      hn.channel = 1;     // Default
-      hn.velocity = 100;  // Default
+      hn.channel = 1;               // Default
+      hn.velocity = 100.0f / 127.0f;  // Normalized [0, 1]
       outSeq.push_back({hn});
     }
   }

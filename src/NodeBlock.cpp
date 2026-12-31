@@ -32,9 +32,10 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
   deleteButton.onClick = [this] {
     // Defer deletion: rebuild() destroys nodeBlocks (including this NodeBlock)
     // so we must not do it while this button's click handler is on the stack.
-    juce::MessageManager::callAsync([cb = onDelete]() {
-      if (cb) {
-        cb();
+    juce::Component::SafePointer<NodeBlock> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+      if (safeThis != nullptr && safeThis->onDelete) {
+        safeThis->onDelete();
       }
     });
   };
@@ -51,7 +52,10 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
                          juce::Colours::white);
   addAndMakeVisible(bypassButton);
   bypassButton.onClick = [this] {
-    targetNode->bypassed = bypassButton.getToggleState();
+    {
+      const juce::ScopedLock sl(parentCanvas.getGraphLock());
+      targetNode->bypassed = bypassButton.getToggleState();
+    }
     if (targetNode->onNodeDirtied) {
       targetNode->onNodeDirtied();
     }
@@ -76,10 +80,13 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
         if (element.floatValueRef != nullptr) {
           slider->setRange(element.floatMin, element.floatMax, element.step);
           slider->setValue(*element.floatValueRef, juce::dontSendNotification);
-          slider->onValueChange = [node = targetNode, slider,
+          slider->onValueChange = [this, node = targetNode, slider,
                                    valRef = element.floatValueRef]() {
-            *valRef = (float)slider->getValue();
-            node->parameterChanged();
+            {
+              const juce::ScopedLock sl(parentCanvas.getGraphLock());
+              *valRef = (float)slider->getValue();
+              node->parameterChanged();
+            }
             if (node->onNodeDirtied) {
               node->onNodeDirtied();
             }
@@ -88,10 +95,13 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
           slider->setRange(element.minValue, element.maxValue, element.step);
           if (element.valueRef != nullptr) {
             slider->setValue(*element.valueRef, juce::dontSendNotification);
-            slider->onValueChange = [node = targetNode, slider,
+            slider->onValueChange = [this, node = targetNode, slider,
                                      valRef = element.valueRef]() {
-              *valRef = (int)slider->getValue();
-              node->parameterChanged();
+              {
+                const juce::ScopedLock sl(parentCanvas.getGraphLock());
+                *valRef = juce::roundToInt(slider->getValue());
+                node->parameterChanged();
+              }
               if (node->onNodeDirtied) {
                 node->onNodeDirtied();
               }
@@ -130,12 +140,14 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
             }
             auto options = juce::PopupMenu::Options().withTargetScreenArea(
                 slider->getScreenBounds());
+            juce::Component::SafePointer<GraphCanvas> safeCanvas(canvasPtr);
             menu.showMenuAsync(
-                options, [node, macroParam, canvasPtr](int result) {
-                  if (result < 2)
+                options, [node, macroParam, safeCanvas](int result) {
+                  if (result < 2 || safeCanvas == nullptr)
                     return;
                   int macroIndex = result - 2;
-                  canvasPtr->performMutation([node, macroParam, macroIndex]() {
+                  safeCanvas->performMutation([node, macroParam, safeCanvas, macroIndex]() {
+                    const juce::ScopedLock sl(safeCanvas->getGraphLock());
                     auto &bindings = macroParam->bindings;
                     bindings.erase(
                         std::remove_if(bindings.begin(), bindings.end(),
@@ -144,20 +156,21 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
                                        }),
                         bindings.end());
                     node->parameterChanged();
-                    if (node->onMappingChanged)
-                      node->onMappingChanged();
                   });
-                  canvasPtr->rebuild();
+                  if (node->onMappingChanged)
+                    node->onMappingChanged();
+                  safeCanvas->rebuild();
                 });
           };
 
           sliderMacroInfos.push_back({slider, element.macroParamRef});
 
-          // Shift+drag binding wiring
+          // Alt+drag binding wiring
+          slider->graphLockPtr = &parentCanvas.getGraphLock();
           slider->selectedMacroPtr = selectedMacroPtr;
           slider->macroParamRef = element.macroParamRef;
           slider->getNextFreeMacro = [canvasPtr]() {
-            return canvasPtr->getEngine().getNextFreeMacro();
+            return canvasPtr->getNextFreeMacro();
           };
           slider->onHoverMacros = [this](std::vector<int> v) {
             if (onHoverMacros) {
@@ -170,12 +183,15 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
               node->onMappingChanged();
             }
           };
-          slider->onBindingChanged = [node = targetNode, canvasPtr]() {
+          juce::Component::SafePointer<GraphCanvas> safeCanvasForSlider(canvasPtr);
+          slider->onBindingChanged = [node = targetNode, safeCanvasForSlider]() {
             node->parameterChanged();
             if (node->onMappingChanged) {
               node->onMappingChanged();
             }
-            canvasPtr->rebuild();
+            if (safeCanvasForSlider != nullptr) {
+              safeCanvasForSlider->rebuild();
+            }
           };
           slider->onRequestMidiLearn = [this](MacroParam *mp) {
             if (onRequestMidiLearn) {
@@ -211,15 +227,17 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
           button->setToggleState(*element.valueRef != 0,
                                  juce::dontSendNotification);
 
-          button->onClick = [node = targetNode, button,
+          button->onClick = [this, node = targetNode, button,
                              valRef = element.valueRef, element]() {
-            if (element.type == UIElementType::Toggle) {
-              *valRef = button->getToggleState() ? 1 : 0;
-            } else {
-              *valRef = (*valRef == 0) ? 1 : 0;
+            {
+              const juce::ScopedLock sl(parentCanvas.getGraphLock());
+              if (element.type == UIElementType::Toggle) {
+                *valRef = button->getToggleState() ? 1 : 0;
+              } else {
+                *valRef = (*valRef == 0) ? 1 : 0;
+              }
+              node->parameterChanged();
             }
-
-            node->parameterChanged();
             if (node->onNodeDirtied) {
               node->onNodeDirtied();
             }
@@ -242,12 +260,14 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
             }
             auto options = juce::PopupMenu::Options().withTargetScreenArea(
                 button->getScreenBounds());
+            juce::Component::SafePointer<GraphCanvas> safeCanvas(canvasPtr);
             menu.showMenuAsync(
-                options, [node, macroParam, canvasPtr](int result) {
-                  if (result < 2)
+                options, [node, macroParam, safeCanvas](int result) {
+                  if (result < 2 || safeCanvas == nullptr)
                     return;
                   int macroIndex = result - 2;
-                  canvasPtr->performMutation([node, macroParam, macroIndex]() {
+                  safeCanvas->performMutation([node, macroParam, safeCanvas, macroIndex]() {
+                    const juce::ScopedLock sl(safeCanvas->getGraphLock());
                     auto &bindings = macroParam->bindings;
                     bindings.erase(
                         std::remove_if(bindings.begin(), bindings.end(),
@@ -256,18 +276,19 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
                                        }),
                         bindings.end());
                     node->parameterChanged();
-                    if (node->onMappingChanged)
-                      node->onMappingChanged();
                   });
-                  canvasPtr->rebuild();
+                  if (node->onMappingChanged)
+                    node->onMappingChanged();
+                  safeCanvas->rebuild();
                 });
           };
 
-          // Shift+click binding wiring
+          // Alt+click binding wiring
+          button->graphLockPtr = &parentCanvas.getGraphLock();
           button->selectedMacroPtr = selectedMacroPtr;
           button->macroParamRef = element.macroParamRef;
           button->getNextFreeMacro = [canvasPtr]() {
-            return canvasPtr->getEngine().getNextFreeMacro();
+            return canvasPtr->getNextFreeMacro();
           };
           button->onMappingChanged = [node = targetNode]() {
             node->parameterChanged();
@@ -275,12 +296,15 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
               node->onMappingChanged();
             }
           };
-          button->onBindingChanged = [node = targetNode, canvasPtr]() {
+          juce::Component::SafePointer<GraphCanvas> safeCanvasForBtn(canvasPtr);
+          button->onBindingChanged = [node = targetNode, safeCanvasForBtn]() {
             node->parameterChanged();
             if (node->onMappingChanged) {
               node->onMappingChanged();
             }
-            canvasPtr->rebuild();
+            if (safeCanvasForBtn != nullptr) {
+              safeCanvasForBtn->rebuild();
+            }
           };
           button->onHoverMacros = [this](std::vector<int> v) {
             if (onHoverMacros) {
@@ -306,10 +330,13 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
         if (element.valueRef != nullptr) {
           combo->setSelectedId(*element.valueRef + 1,
                                juce::dontSendNotification);
-          combo->onChange = [node = targetNode, combo,
+          combo->onChange = [this, node = targetNode, combo,
                              valRef = element.valueRef]() {
-            *valRef = combo->getSelectedId() - 1;
-            node->parameterChanged();
+            {
+              const juce::ScopedLock sl(parentCanvas.getGraphLock());
+              *valRef = combo->getSelectedId() - 1;
+              node->parameterChanged();
+            }
             if (node->onNodeDirtied) {
               node->onNodeDirtied();
             }
@@ -332,12 +359,14 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
             }
             auto options = juce::PopupMenu::Options().withTargetScreenArea(
                 combo->getScreenBounds());
+            juce::Component::SafePointer<GraphCanvas> safeCanvas(canvasPtr);
             menu.showMenuAsync(
-                options, [node, macroParam, canvasPtr](int result) {
-                  if (result < 2)
+                options, [node, macroParam, safeCanvas](int result) {
+                  if (result < 2 || safeCanvas == nullptr)
                     return;
                   int macroIndex = result - 2;
-                  canvasPtr->performMutation([node, macroParam, macroIndex]() {
+                  safeCanvas->performMutation([node, macroParam, safeCanvas, macroIndex]() {
+                    const juce::ScopedLock sl(safeCanvas->getGraphLock());
                     auto &bindings = macroParam->bindings;
                     bindings.erase(
                         std::remove_if(bindings.begin(), bindings.end(),
@@ -346,17 +375,18 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
                                        }),
                         bindings.end());
                     node->parameterChanged();
-                    if (node->onMappingChanged)
-                      node->onMappingChanged();
                   });
-                  canvasPtr->rebuild();
+                  if (node->onMappingChanged)
+                    node->onMappingChanged();
+                  safeCanvas->rebuild();
                 });
           };
 
+          combo->graphLockPtr = &parentCanvas.getGraphLock();
           combo->selectedMacroPtr = selectedMacroPtr;
           combo->macroParamRef = element.macroParamRef;
           combo->getNextFreeMacro = [canvasPtr]() {
-            return canvasPtr->getEngine().getNextFreeMacro();
+            return canvasPtr->getNextFreeMacro();
           };
           combo->onHoverMacros = [this](std::vector<int> v) {
             if (onHoverMacros) {
@@ -369,12 +399,15 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
               node->onMappingChanged();
             }
           };
-          combo->onBindingChanged = [node = targetNode, canvasPtr]() {
+          juce::Component::SafePointer<GraphCanvas> safeCanvasForCombo(canvasPtr);
+          combo->onBindingChanged = [node = targetNode, safeCanvasForCombo]() {
             node->parameterChanged();
             if (node->onMappingChanged) {
               node->onMappingChanged();
             }
-            canvasPtr->rebuild();
+            if (safeCanvasForCombo != nullptr) {
+              safeCanvasForCombo->rebuild();
+            }
           };
           combo->onRequestMidiLearn = [this](MacroParam *mp) {
             if (onRequestMidiLearn) {
@@ -403,8 +436,11 @@ NodeBlock::NodeBlock(const std::shared_ptr<GraphNode> &node,
   createComponents(layout.elements, dynamicComponents);
 
   if (layout.hasUnfoldedLayout()) {
+    isExpanded = targetNode->isUnfoldedRuntime;
     addAndMakeVisible(expandButton);
     expandButton.setClickingTogglesState(true);
+    expandButton.setToggleState(isExpanded, juce::dontSendNotification);
+    expandButton.setButtonText(isExpanded ? "<" : ">");
     expandButton.setColour(juce::TextButton::buttonColourId,
                            juce::Colours::transparentBlack);
     expandButton.setColour(juce::TextButton::buttonOnColourId,
@@ -434,7 +470,8 @@ void NodeBlock::toggleExpansion() {
   // When trying to expand, check that the unfold footprint is clear.
   if (!isExpanded &&
       !parentCanvas.getEngine().isUnfoldFootprintClear(targetNode.get())) {
-    // Flash the expand button to signal there's no room.
+    // Revert toggle state and flash the expand button to signal there's no room.
+    expandButton.setToggleState(false, juce::dontSendNotification);
     unfoldBlockedFlashCounter = 6;
     expandButton.setColour(juce::TextButton::textColourOffId,
                            juce::Colours::orangered);
@@ -964,10 +1001,12 @@ void NodeBlock::mouseDown(const juce::MouseEvent &e) {
 
     m.addSubMenu("Replace with...", replaceMenu);
 
-    m.showMenuAsync(juce::PopupMenu::Options(), [this, types](int result) {
+    juce::Component::SafePointer<NodeBlock> safeThis(this);
+    m.showMenuAsync(juce::PopupMenu::Options(), [safeThis, types](int result) {
+      if (safeThis == nullptr) return;
       if (result > 0 && result <= (int)types.size()) {
-        if (onReplaceRequest) {
-          onReplaceRequest(types[(size_t)result - 1]);
+        if (safeThis->onReplaceRequest) {
+          safeThis->onReplaceRequest(types[(size_t)result - 1]);
         }
       }
     });

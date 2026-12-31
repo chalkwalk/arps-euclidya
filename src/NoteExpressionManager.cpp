@@ -22,6 +22,9 @@ void NoteExpressionManager::processMidi(juce::MidiBuffer &midiMessages) {
     if (message.isNoteOn()) {
       polyAftertouchState[{message.getChannel(), message.getNoteNumber()}] =
           0.0f;
+    } else if (message.isAftertouch()) {
+      polyAftertouchState[{message.getChannel(), message.getNoteNumber()}] =
+          static_cast<float>(message.getAfterTouchValue()) / 127.0f;
     } else if (message.isChannelPressure()) {
       int ch = message.getChannel();
       if (ch >= 1 && ch <= 16) {
@@ -30,7 +33,8 @@ void NoteExpressionManager::processMidi(juce::MidiBuffer &midiMessages) {
       }
     }
 
-    if (ignoreMpeMasterPressure && !mpeInstrument.isLegacyModeEnabled() &&
+    if (ignoreMpeMasterPressure.load(std::memory_order_relaxed) &&
+        !mpeInstrument.isLegacyModeEnabled() &&
         message.isChannelPressure() && message.getChannel() == 1) {
       // Skip Master Channel Pressure in MPE mode if workaround active
     } else {
@@ -47,6 +51,9 @@ void NoteExpressionManager::handleMidiMessage(
 
   if (message.isNoteOn()) {
     polyAftertouchState[{message.getChannel(), message.getNoteNumber()}] = 0.0f;
+  } else if (message.isAftertouch()) {
+    polyAftertouchState[{message.getChannel(), message.getNoteNumber()}] =
+        static_cast<float>(message.getAfterTouchValue()) / 127.0f;
   } else if (message.isChannelPressure()) {
     int ch = message.getChannel();
     if (ch >= 1 && ch <= 16) {
@@ -55,7 +62,8 @@ void NoteExpressionManager::handleMidiMessage(
     }
   }
 
-  if (ignoreMpeMasterPressure && !mpeInstrument.isLegacyModeEnabled() &&
+  if (ignoreMpeMasterPressure.load(std::memory_order_relaxed) &&
+      !mpeInstrument.isLegacyModeEnabled() &&
       message.isChannelPressure() && message.getChannel() == 1) {
     // Skip Master Channel Pressure in MPE mode if workaround active
   } else {
@@ -69,29 +77,53 @@ void NoteExpressionManager::handleNoteOn(int channel, int noteNumber,
                                          float velocity, int32_t noteID) {
   std::lock_guard<std::recursive_mutex> lock(stateMutex);
 
-  int targetChannel = channel + 1;
+  const int sourceCh = std::clamp(channel + 1, 1, 16);
+  int targetChannel = sourceCh;
 
   if (noteID != -1) {
     // 1. Try to use the host's preferred channel first (2-16)
-    int preferred = channel + 1;
-    if (preferred >= 2 && preferred <= 16 && !channelInUse[(size_t)preferred]) {
-      targetChannel = preferred;
+    if (sourceCh >= 2 && sourceCh <= 16 && !channelInUse[(size_t)sourceCh]) {
+      targetChannel = sourceCh;
     } else {
-      // 2. If occupied or invalid, find any free channel
+      // 2. If occupied or invalid, find any free member channel (2-16)
+      int foundFree = -1;
       for (int ch = 2; ch <= 16; ++ch) {
         if (!channelInUse[(size_t)ch]) {
-          targetChannel = ch;
+          foundFree = ch;
           break;
+        }
+      }
+      if (foundFree != -1) {
+        targetChannel = foundFree;
+      } else {
+        // 3. All 15 member channels busy: steal via round-robin cursor so we
+        // never corrupt MPE master channel 1.
+        targetChannel = std::clamp(nextStealChannel, 2, 16);
+        nextStealChannel = (targetChannel >= 16) ? 2 : (targetChannel + 1);
+        for (auto it = clapIDToChannel.begin(); it != clapIDToChannel.end();) {
+          if (it->second == targetChannel) {
+            it = clapIDToChannel.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (auto it = noteIDMap.begin(); it != noteIDMap.end();) {
+          if (it->first.first == targetChannel) {
+            it = noteIDMap.erase(it);
+          } else {
+            ++it;
+          }
         }
       }
     }
 
     channelInUse[(size_t)targetChannel] = true;
     clapIDToChannel[noteID] = targetChannel;
-    channelToSourceChannel[(size_t)targetChannel] = channel + 1;
+    channelToSourceChannel[(size_t)targetChannel] = sourceCh;
   }
 
-  auto noteOnVelocity = juce::MPEValue::fromUnsignedFloat(velocity);
+  auto noteOnVelocity =
+      juce::MPEValue::fromUnsignedFloat(std::clamp(velocity, 0.0f, 1.0f));
   mpeInstrument.noteOn(targetChannel, noteNumber, noteOnVelocity);
   isDirty = true;
 
@@ -131,10 +163,11 @@ void NoteExpressionManager::handleNoteOff(int channel, int noteNumber,
 
   // 3. Final fallback: master channel or legacy mapping
   if (targetChannel == -1) {
-    targetChannel = channel + 1;
+    targetChannel = std::clamp(channel + 1, 1, 16);
   }
 
-  auto noteOffVelocity = juce::MPEValue::fromUnsignedFloat(velocity);
+  auto noteOffVelocity =
+      juce::MPEValue::fromUnsignedFloat(std::clamp(velocity, 0.0f, 1.0f));
   mpeInstrument.noteOff(targetChannel, noteNumber, noteOffVelocity);
   isDirty = true;
 }
@@ -145,7 +178,7 @@ void NoteExpressionManager::handleNoteExpression(int channel, int noteNumber,
   juce::ignoreUnused(noteNumber);
   std::lock_guard<std::recursive_mutex> lock(stateMutex);
 
-  int targetChannel = channel + 1;
+  int targetChannel = std::clamp(channel + 1, 1, 16);
   if (noteID != -1) {
     auto it = clapIDToChannel.find(noteID);
     if (it != clapIDToChannel.end()) {
@@ -155,16 +188,20 @@ void NoteExpressionManager::handleNoteExpression(int channel, int noteNumber,
 
   switch (type) {
     case NoteExpressionType::Tuning:
-      mpeInstrument.pitchbend(targetChannel,
-                              juce::MPEValue::fromUnsignedFloat(value));
+      // CLAP_NOTE_EXPRESSION_TUNING is signed semitones relative to center.
+      mpeInstrument.pitchbend(
+          targetChannel,
+          juce::MPEValue::fromSignedFloat(std::clamp(value / 48.0f, -1.0f, 1.0f)));
       break;
     case NoteExpressionType::Brightness:
-      mpeInstrument.timbre(targetChannel,
-                           juce::MPEValue::fromUnsignedFloat(value));
+      mpeInstrument.timbre(
+          targetChannel,
+          juce::MPEValue::fromUnsignedFloat(std::clamp(value, 0.0f, 1.0f)));
       break;
     case NoteExpressionType::Pressure:
-      mpeInstrument.pressure(targetChannel,
-                             juce::MPEValue::fromUnsignedFloat(value));
+      mpeInstrument.pressure(
+          targetChannel,
+          juce::MPEValue::fromUnsignedFloat(std::clamp(value, 0.0f, 1.0f)));
       break;
     case NoteExpressionType::Volume:
       break;
@@ -321,6 +358,7 @@ void NoteExpressionManager::noteAdded(juce::MPENote /*newNote*/) {
 void NoteExpressionManager::noteReleased(juce::MPENote finishedNote) {
   auto key = std::make_pair(finishedNote.midiChannel, finishedNote.initialNote);
   smoothedPressure.erase(key);
+  polyAftertouchState.erase(key);
 
   auto idIt = noteIDMap.find(key);
   if (idIt != noteIDMap.end()) {

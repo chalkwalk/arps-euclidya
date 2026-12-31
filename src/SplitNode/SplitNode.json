@@ -5,9 +5,11 @@
     {
       "type": "ComboBox",
       "options": [
-        "Alternating",
-        "Random",
-        "Probability"
+        "Half",
+        "Odd / Even",
+        "Percent",
+        "First",
+        "Last"
       ],
       "gridBounds": [
         0,
@@ -19,7 +21,7 @@
     },
     {
       "type": "Label",
-      "label": "Prob %",
+      "label": "Split %",
       "gridBounds": [
         0,
         7,

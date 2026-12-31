@@ -10,10 +10,12 @@ class EuclideanVisualizer : public juce::Component {
 
   void update(const std::vector<bool> &pattern, int patternIdx,
               const std::vector<bool> &rhythm, int rhythmIdx, bool notePlayed) {
+    bool needsRepaint = false;
     if (pattern != currentPattern || rhythm != currentRhythm) {
       currentPattern = pattern;
       currentRhythm = rhythm;
       pathsDirty = true;
+      needsRepaint = true;
     }
 
     if (patternIdx != currentPatternIdx || rhythmIdx != currentRhythmIdx ||
@@ -21,9 +23,15 @@ class EuclideanVisualizer : public juce::Component {
       currentPatternIdx = patternIdx;
       currentRhythmIdx = rhythmIdx;
       currentNotePlayed = notePlayed;
+      needsRepaint = true;
+    }
+
+    if (needsRepaint) {
       repaint();
     }
   }
+
+  void resized() override { pathsDirty = true; }
 
   void paint(juce::Graphics &g) override {
     auto bounds = getLocalBounds().toFloat().reduced(10.0f);

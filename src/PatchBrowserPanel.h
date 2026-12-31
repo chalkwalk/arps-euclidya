@@ -8,7 +8,7 @@
 class PatchBrowserPanel : public juce::Component, public juce::ListBoxModel {
  public:
   PatchBrowserPanel(ArpsEuclidyaProcessor &p, PatchLibrary &lib);
-  ~PatchBrowserPanel() override = default;
+  ~PatchBrowserPanel() override;
 
   void paint(juce::Graphics &g) override;
   void resized() override;
@@ -53,6 +53,8 @@ class PatchBrowserPanel : public juce::Component, public juce::ListBoxModel {
   juce::ListBox patchList;
 
   std::unique_ptr<juce::FileChooser> fileChooser;
+  juce::Component::SafePointer<juce::DialogWindow> saveDialog;
+  juce::Component::SafePointer<juce::DialogWindow> settingsDialog;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PatchBrowserPanel)
 };

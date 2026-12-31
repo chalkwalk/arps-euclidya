@@ -17,9 +17,9 @@ namespace {
 
 // Bit i set means step i is in the scale. Written low-to-high so the test
 // reads in the same order as a scale degree list, unlike a binary literal.
-uint32_t maskOf(std::initializer_list<int> steps) {
-  uint32_t m = 0;
-  for (int s : steps) m |= (1u << s);
+uint64_t maskOf(std::initializer_list<int> steps) {
+  uint64_t m = 0;
+  for (int s : steps) m |= (1ULL << static_cast<unsigned>(s));
   return m;
 }
 
@@ -58,7 +58,7 @@ std::vector<int> shapeOf(const NoteSequence &s) {
 
 // QuantizerNode is non-copyable (JUCE leak detector), so it is configured in
 // place rather than returned by value.
-void configure(QuantizerNode &q, int mode, uint32_t mask, int root = 0,
+void configure(QuantizerNode &q, int mode, uint64_t mask, int root = 0,
                int steps = 12, int restOnDrop = 1) {
   q.mode = mode;
   q.rootNote = root;
@@ -76,14 +76,15 @@ void configure(QuantizerNode &q, int mode, uint32_t mask, int root = 0,
 TEST_CASE("a freshly constructed Quantizer is in Ionian", "[quantizer]") {
   const QuantizerNode q;
   REQUIRE(q.stepsPerOctave.load() == 12);
-  const uint32_t mask = q.stepMaskBits.load();
+  const uint64_t mask = q.stepMaskBits.load();
 
   for (int degree = 0; degree < 12; ++degree) {
     const bool expected =
         std::find(std::begin(kIonian), std::end(kIonian), degree) !=
         std::end(kIonian);
     INFO("degree " << degree << " expected in-scale: " << expected);
-    CHECK((((mask >> degree) & 1u) != 0u) == expected);
+    CHECK((((mask >> static_cast<unsigned>(degree)) & 1ULL) != 0ULL) ==
+          expected);
   }
 }
 

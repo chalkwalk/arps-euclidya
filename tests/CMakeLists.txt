@@ -30,7 +30,8 @@ target_sources(ArpsTests PRIVATE
     TestGraphStateRoundTrip.cpp
     TestNodeRegistry.cpp
     TestClockManager.cpp
-    TestMidiOutTransport.cpp)
+    TestMidiOutTransport.cpp
+    TestReleaseRegressions.cpp)
 
 target_include_directories(ArpsTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 

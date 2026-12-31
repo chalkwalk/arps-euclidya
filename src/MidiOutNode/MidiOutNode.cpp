@@ -113,6 +113,16 @@ int findIndexOfNote(const std::vector<bool> &pattern, int n) {
   return 0;  // Should not happen if beats > 0
 }
 
+int posMod(long long a, long long m) {
+  return static_cast<int>(((a % m) + m) % m);
+}
+
+long long floorDiv(long long a, long long b) {
+  long long q = a / b;
+  long long r = a % b;
+  return (r != 0 && ((a < 0) != (b < 0))) ? (q - 1) : q;
+}
+
 }  // namespace
 
 void MidiOutNode::clampParameters() {
@@ -145,8 +155,136 @@ void MidiOutNode::clampParameters() {
   ui_rOffsetMax = (rSteps + 1) / 2;
 }
 
+std::vector<NoteInfo> MidiOutNode::drainPlayingNotes() {
+  std::vector<NoteInfo> drained;
+  drained.swap(playingNotes);
+  pendingNoteOns.clear();
+  mptAllocator.reset();
+  return drained;
+}
+
+void MidiOutNode::flushAndSilence(NoteEventCollector &collector) {
+  for (const auto &pn : playingNotes) {
+    collector.addNoteOff(pn.channel, pn.noteNumber, 0.0f, 0, pn.noteID);
+  }
+  playingNotes.clear();
+  pendingNoteOns.clear();
+  mptAllocator.reset();
+}
+
+std::vector<CCLaneState> MidiOutNode::getCCLanesSnapshot() const {
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+  return ccLanes;
+}
+
+void MidiOutNode::setCCLaneAnchor(int ccNumber, float val) {
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+  for (auto &lane : ccLanes) {
+    if (lane.ccNumber == ccNumber) {
+      lane.anchorValue = std::clamp(val, 0.0f, 1.0f);
+      break;
+    }
+  }
+}
+
+void MidiOutNode::setCCLaneHoldOnRest(int ccNumber, bool hold) {
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+  for (auto &lane : ccLanes) {
+    if (lane.ccNumber == ccNumber) {
+      lane.holdOnRest = hold;
+      break;
+    }
+  }
+}
+
+void MidiOutNode::setCCLaneSlew(int ccNumber, float slew) {
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+  for (auto &lane : ccLanes) {
+    if (lane.ccNumber == ccNumber) {
+      lane.slewAmount = std::clamp(slew, 0.0f, 1.0f);
+      break;
+    }
+  }
+}
+
+void MidiOutNode::setCCLaneName(int ccNumber, const juce::String &name) {
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+  for (auto &lane : ccLanes) {
+    if (lane.ccNumber == ccNumber) {
+      lane.name = name;
+      break;
+    }
+  }
+}
+
+void MidiOutNode::fireSingleNote(NoteEventCollector &collector, int numSamples,
+                                 int noteNumber, float velocity, int32_t noteID,
+                                 float totalPitchBend, float pressure,
+                                 float timbre, bool passExpr, bool emitTuning,
+                                 bool usePerNoteChannels, int sampleOffset,
+                                 int duration, bool isFlexGate) {
+  const int safeOffset = std::clamp(sampleOffset, 0, numSamples - 1);
+  int usedChannel = outputChannel;
+
+  if (usePerNoteChannels) {
+    auto allocation = mptAllocator.allocate(noteID);
+    usedChannel =
+        allocation.first + 1;  // slot 0 -> channel 2 (via collector)
+    if (allocation.second != -1) {
+      auto itC = playingNotes.begin();
+      while (itC != playingNotes.end()) {
+        if (itC->noteID == allocation.second) {
+          collector.addNoteOff(itC->channel, itC->noteNumber, 0.0f, safeOffset,
+                               itC->noteID);
+          itC = playingNotes.erase(itC);
+          break;
+        }
+        ++itC;
+      }
+    }
+  } else {
+    auto itC = playingNotes.begin();
+    while (itC != playingNotes.end()) {
+      if (itC->channel == usedChannel && itC->noteNumber == noteNumber) {
+        collector.addNoteOff(itC->channel, itC->noteNumber, 0.0f, safeOffset,
+                             itC->noteID);
+        itC = playingNotes.erase(itC);
+      } else {
+        ++itC;
+      }
+    }
+  }
+
+  if (emitTuning) {
+    collector.addNoteExpression(usedChannel, noteNumber,
+                                NoteExpressionType::Tuning, totalPitchBend,
+                                safeOffset, noteID);
+  }
+  if (passExpr) {
+    if (pressure > 0.001f) {
+      collector.addNoteExpression(usedChannel, noteNumber,
+                                  NoteExpressionType::Pressure, pressure,
+                                  safeOffset, noteID);
+    }
+    if (timbre > 0.001f) {
+      collector.addNoteExpression(usedChannel, noteNumber,
+                                  NoteExpressionType::Brightness, timbre,
+                                  safeOffset, noteID);
+    }
+  }
+
+  collector.addNoteOn(usedChannel, noteNumber, velocity, safeOffset, noteID);
+
+  const int scheduledSamples =
+      isFlexGate ? -1 : (safeOffset + std::max(0, duration));
+  playingNotes.push_back({usedChannel, noteNumber, noteID, scheduledSamples});
+}
+
 void MidiOutNode::flushPlayingNotes(NoteEventCollector &collector,
                                     int numSamples) {
+  if (numSamples <= 0) {
+    return;
+  }
   const bool usePerNoteChannels =
       (channelMode == 1) ||
       (activeTuning != nullptr && !activeTuning->isIdentity());
@@ -158,8 +296,8 @@ void MidiOutNode::flushPlayingNotes(NoteEventCollector &collector,
       continue;
     }
     if (it->remainingSamples < numSamples) {
-      // It expires in THIS block (at offset std::max(0, remainingSamples))
-      int offset = std::max(0, it->remainingSamples);
+      // It expires in THIS block (at offset clamped to [0, numSamples - 1])
+      int offset = std::clamp(it->remainingSamples, 0, numSamples - 1);
       if (usePerNoteChannels) {
         mptAllocator.release(it->noteID);
       }
@@ -175,32 +313,23 @@ void MidiOutNode::flushPlayingNotes(NoteEventCollector &collector,
 
 void MidiOutNode::flushPendingNoteOns(NoteEventCollector &collector,
                                       int numSamples) {
+  if (numSamples <= 0) {
+    return;
+  }
+  const bool usePerNoteChannels =
+      (channelMode == 1) ||
+      (activeTuning != nullptr && !activeTuning->isIdentity());
+
   for (auto it = pendingNoteOns.begin(); it != pendingNoteOns.end();) {
-    it->samplesUntilFire -= numSamples;
     if (it->samplesUntilFire < numSamples) {
-      int offset = std::max(0, it->samplesUntilFire);
-      if (it->emitTuning) {
-        collector.addNoteExpression(it->channel, it->noteNumber,
-                                    NoteExpressionType::Tuning,
-                                    it->totalPitchBend, offset, it->noteID);
-      }
-      if (it->passExpr) {
-        if (it->pressure > 0.001f)
-          collector.addNoteExpression(it->channel, it->noteNumber,
-                                      NoteExpressionType::Pressure,
-                                      it->pressure, offset, it->noteID);
-        if (it->timbre > 0.001f)
-          collector.addNoteExpression(it->channel, it->noteNumber,
-                                      NoteExpressionType::Brightness,
-                                      it->timbre, offset, it->noteID);
-      }
-      collector.addNoteOn(it->channel, it->noteNumber, it->velocity, offset,
-                          it->noteID);
-      int noteEndSample = offset + it->noteDuration;
-      playingNotes.push_back({it->channel, it->noteNumber, it->noteID,
-                              std::max(0, noteEndSample - numSamples)});
+      int offset = std::clamp(it->samplesUntilFire, 0, numSamples - 1);
+      fireSingleNote(collector, numSamples, it->noteNumber, it->velocity,
+                     it->noteID, it->totalPitchBend, it->pressure, it->timbre,
+                     it->passExpr, it->emitTuning, usePerNoteChannels, offset,
+                     it->noteDuration, /*isFlexGate=*/false);
       it = pendingNoteOns.erase(it);
     } else {
+      it->samplesUntilFire -= numSamples;
       ++it;
     }
   }
@@ -231,64 +360,71 @@ void MidiOutNode::process() {
   }
 
   // Refresh CC lane registry from the CC input sequence (port 1).
-  auto it1 = inputSequences.find(1);
-  if (it1 != inputSequences.end() && !it1->second.empty()) {
-    // Collect all unique CC# present in the sequence.
-    std::vector<int> activeCCs;
-    for (const auto &step : it1->second) {
-      for (const auto &ev : step) {
-        if (const auto *cc = asCC(ev)) {
-          bool found = false;
-          for (int n : activeCCs) {
-            if (n == cc->ccNumber) {
-              found = true;
-              break;
+  {
+    const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+    auto it1 = inputSequences.find(1);
+    if (it1 != inputSequences.end() && !it1->second.empty()) {
+      // Collect all unique CC# present in the sequence.
+      std::vector<int> activeCCs;
+      for (const auto &step : it1->second) {
+        for (const auto &ev : step) {
+          if (const auto *cc = asCC(ev)) {
+            bool found = false;
+            for (int n : activeCCs) {
+              if (n == cc->ccNumber) {
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              activeCCs.push_back(cc->ccNumber);
             }
           }
-          if (!found) {
-            activeCCs.push_back(cc->ccNumber);
+        }
+      }
+      // Ensure a lane exists for every active CC#.
+      for (int ccNum : activeCCs) {
+        bool found = false;
+        for (const auto &lane : ccLanes) {
+          if (lane.ccNumber == ccNum) {
+            found = true;
+            break;
           }
         }
-      }
-    }
-    // Ensure a lane exists for every active CC#.
-    for (int ccNum : activeCCs) {
-      bool found = false;
-      for (const auto &lane : ccLanes) {
-        if (lane.ccNumber == ccNum) {
-          found = true;
-          break;
+        if (!found) {
+          CCLaneState lane;
+          lane.ccNumber = ccNum;
+          lane.name = "CC " + juce::String(ccNum);
+          ccLanes.push_back(lane);
         }
       }
-      if (!found) {
-        CCLaneState lane;
-        lane.ccNumber = ccNum;
-        lane.name = "CC " + juce::String(ccNum);
-        ccLanes.push_back(lane);
+      // Remove lanes for CC#s no longer in the sequence.
+      ccLanes.erase(
+          std::remove_if(ccLanes.begin(), ccLanes.end(),
+                         [&activeCCs](const CCLaneState &l) {
+                           for (int n : activeCCs) {
+                             if (n == l.ccNumber) return false;
+                           }
+                           return true;
+                         }),
+          ccLanes.end());
+      // Clamp ccIndex.
+      int ccLen = (int)it1->second.size();
+      if (ccLen > 0 && ccIndex >= ccLen) {
+        ccIndex = 0;
       }
-    }
-    // Remove lanes for CC#s no longer in the sequence.
-    ccLanes.erase(
-        std::remove_if(ccLanes.begin(), ccLanes.end(),
-                       [&activeCCs](const CCLaneState &l) {
-                         for (int n : activeCCs) {
-                           if (n == l.ccNumber) return false;
-                         }
-                         return true;
-                       }),
-        ccLanes.end());
-    // Clamp ccIndex.
-    int ccLen = (int)it1->second.size();
-    if (ccLen > 0 && ccIndex >= ccLen) {
+    } else {
+      ccLanes.clear();
       ccIndex = 0;
     }
-  } else {
-    ccLanes.clear();
-    ccIndex = 0;
   }
 }
 
 void MidiOutNode::flushCCSlew(NoteEventCollector &collector, int numSamples) {
+  if (numSamples <= 0) {
+    return;
+  }
+  const juce::SpinLock::ScopedLockType sl(ccLanesLock);
   // Per-block slew: advance a centered linear ramp toward targetValue.
   // setTarget() initialises elapsed = slewTotal/2, so the value jumps to the
   // midpoint immediately on the beat and completes the second half linearly
@@ -323,6 +459,13 @@ void MidiOutNode::flushCCSlew(NoteEventCollector &collector, int numSamples) {
 
 void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
                                  std::atomic<int32_t> &noteIDCounter) {
+  if (numSamples <= 0) {
+    return;
+  }
+  // Ensure macro-modulated syncMode/patternMode/channelMode are up to date
+  // even when stopped or before a tick fires.
+  clampParameters();
+
   auto it0 = inputSequences.find(0);
   bool holdingNotes = (it0 != inputSequences.end() && !it0->second.empty());
   bool isPlaying = clockManager.isHostPlaying();
@@ -592,6 +735,7 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
         if (!rPat.empty() && !pat.empty()) {
           // Helper: apply rest behaviour to all CC lanes
           auto applyRest = [this, samplesPerTick]() {
+            const juce::SpinLock::ScopedLockType sl(ccLanesLock);
             for (auto &lane : ccLanes) {
               if (!lane.holdOnRest)
                 lane.setTarget(lane.anchorValue, (float)samplesPerTick);
@@ -599,6 +743,7 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
           };
           // Helper: set CC lane targets from a sequence step
           auto applyStep = [this, samplesPerTick](const EventStep &step) {
+            const juce::SpinLock::ScopedLockType sl(ccLanesLock);
             for (const auto &ev : step) {
               if (const auto *cc = asCC(ev)) {
                 for (auto &lane : ccLanes) {
@@ -613,26 +758,27 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
 
           if (syncMode == SyncMode::Deterministic) {
             long long absTick = (long long)currTick;
-            rhythmIndex = (int)(absTick % (long long)aRS);
-            long long cycles = absTick / (long long)aRS;
-            int partial = (int)(absTick % (long long)aRS);
+            rhythmIndex = posMod(absTick, (long long)aRS);
+            long long cycles = floorDiv(absTick, (long long)aRS);
+            int partial = posMod(absTick, (long long)aRS);
             long long nR = (cycles * (long long)aRB) +
                            (long long)countOnes(rPat, partial);
             if (patternMode == PatternMode::Clocked) {
               // See note in note path: nR is already the 0-indexed beat.
               long long k = nR;
-              long long pCyc = k / (long long)aPB;
-              int pNoteIdx = (int)(k % (long long)aPB);
+              long long pCyc = floorDiv(k, (long long)aPB);
+              int pNoteIdx = posMod(k, (long long)aPB);
               long long pos = (pCyc * (long long)aPS) +
                               (long long)findIndexOfNote(pat, pNoteIdx);
-              patternIndex = (int)(pos % (long long)aPS);
-              ccIndex = (int)(pos % (long long)ccLenT);
+              patternIndex = posMod(pos, (long long)aPS);
+              ccIndex = posMod(pos, (long long)ccLenT);
             } else {
-              patternIndex = (int)(nR % (long long)aPS);
-              ccIndex = (int)(nR % (long long)ccLenT);
+              patternIndex = posMod(nR, (long long)aPS);
+              ccIndex = posMod(nR, (long long)ccLenT);
             }
             bool isBeat = rPat[(size_t)rhythmIndex % rPat.size()];
-            visualRhythmIndex = rhythmIndex % (int)rPat.size();
+            visualRhythmIndex.store(rhythmIndex % (int)rPat.size(),
+                                    std::memory_order_relaxed);
             if (!isBeat) {
               applyRest();
             } else {
@@ -642,7 +788,8 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
           } else {
             // Synchronized (non-Deterministic) CC-only
             bool isBeat = rPat[(size_t)rhythmIndex % rPat.size()];
-            visualRhythmIndex = rhythmIndex % (int)rPat.size();
+            visualRhythmIndex.store(rhythmIndex % (int)rPat.size(),
+                                    std::memory_order_relaxed);
             rhythmIndex = (rhythmIndex + 1) % (int)rPat.size();
             if (!isBeat) {
               applyRest();
@@ -710,10 +857,6 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
     std::vector<bool> rhythmPattern = chalkwalk::music::pattern(
         actualRSteps, actualRBeats, actualROffset);
 
-    if (rhythmPattern.empty()) {
-      return;
-    }
-
     // --- Pattern Logic ---
     int actualPSteps = resolveMacroInt(macroPSteps, pSteps, 1, 32);
     int actualPBeats = resolveMacroInt(macroPBeats, pBeats, 1, actualPSteps);
@@ -725,417 +868,316 @@ void MidiOutNode::generateOutput(NoteEventCollector &collector, int numSamples,
     std::vector<bool> pattern = chalkwalk::music::pattern(
         actualPSteps, actualPBeats, actualPOffset);
 
-    if (pattern.empty()) {
-      return;
-    }
+    // Only process tick when both Euclidean patterns are non-empty.
+    // Never early-return before flushPlayingNotes() at the bottom of generateOutput().
+    if (!rhythmPattern.empty() && !pattern.empty()) {
+      // --- Mode-Specific Index Calculation ---
+      if (syncMode == SyncMode::Deterministic) {
+        long long absTick = (long long)currTick;
+        rhythmIndex = posMod(absTick, (long long)actualRSteps);
 
-    // --- Mode-Specific Index Calculation ---
-    if (syncMode == SyncMode::Deterministic) {
-      long long absTick = (long long)currTick;
-      rhythmIndex = (int)(absTick % (long long)actualRSteps);
+        long long cycles = floorDiv(absTick, (long long)actualRSteps);
+        int partialSteps = posMod(absTick, (long long)actualRSteps);
+        long long nR = (cycles * (long long)actualRBeats) +
+                       (long long)countOnes(rhythmPattern, partialSteps);
 
-      long long cycles = absTick / (long long)actualRSteps;
-      int partialSteps = (int)(absTick % (long long)actualRSteps);
-      long long nR = (cycles * (long long)actualRBeats) +
-                     (long long)countOnes(rhythmPattern, partialSteps);
+        if (patternMode == PatternMode::Clocked) {
+          long long k = nR;
+          long long pCycles = floorDiv(k, (long long)actualPBeats);
+          int pNoteIdx = posMod(k, (long long)actualPBeats);
+          long long pos = (pCycles * (long long)actualPSteps) +
+                          (long long)findIndexOfNote(pattern, pNoteIdx);
 
-      if (patternMode == PatternMode::Clocked) {
-        // nR is the 0-indexed position of the current rhythm beat among all
-        // beats fired so far (countOnes counts beats strictly before this
-        // step, which for a step where rPat[i]=true is exactly that index).
-        // So nR is itself the 0-indexed pattern beat to fire — no -1 offset.
-        long long k = nR;
-        long long pCycles = k / (long long)actualPBeats;
-        int pNoteIdx = (int)(k % (long long)actualPBeats);
-        long long pos = (pCycles * (long long)actualPSteps) +
-                        (long long)findIndexOfNote(pattern, pNoteIdx);
-
-        patternIndex = (int)(pos % (long long)actualPSteps);
-        sequenceIndex = (int)(pos % (long long)sequence.size());
-        if (ccLen > 0) ccIndex = (int)(pos % (long long)ccLen);
-      } else {
-        // Gated: Rhythm counts map directly to Indices
-        patternIndex = (int)(nR % (long long)actualPSteps);
-        sequenceIndex = (int)(nR % (long long)sequence.size());
-        if (ccLen > 0) ccIndex = (int)(nR % (long long)ccLen);
-      }
-    }
-
-    bool isRhythmBeat =
-        rhythmPattern[(size_t)rhythmIndex % rhythmPattern.size()];
-    visualRhythmIndex = rhythmIndex % (int)rhythmPattern.size();
-
-    if (syncMode != SyncMode::Deterministic) {
-      rhythmIndex = ((rhythmIndex + 1) % (int)rhythmPattern.size());
-    }
-
-    if (!isRhythmBeat) {
-      // CC rest: rhythm didn't fire this tick
-      if (ccLen > 0) {
-        for (auto &lane : ccLanes) {
-          if (!lane.holdOnRest)
-            lane.setTarget(lane.anchorValue, (float)samplesPerTick);
+          patternIndex = posMod(pos, (long long)actualPSteps);
+          sequenceIndex = posMod(pos, (long long)sequence.size());
+          if (ccLen > 0) ccIndex = posMod(pos, (long long)ccLen);
+        } else {
+          // Gated: Rhythm counts map directly to Indices
+          patternIndex = posMod(nR, (long long)actualPSteps);
+          sequenceIndex = posMod(nR, (long long)sequence.size());
+          if (ccLen > 0) ccIndex = posMod(nR, (long long)ccLen);
         }
       }
-      // Flex gate: a rhythm rest breaks any held notes. Give them their
-      // gate%-based duration so they expire naturally after the last beat.
-      if (flexGate) {
-        float agp =
-            resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
-        double sr =
-            clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
-        int minDur = (int)std::ceil(sr * 0.001);
-        int relDur = std::max(minDur, (int)(samplesPerTick * agp));
-        for (auto &pn : playingNotes)
-          if (pn.remainingSamples == -1)
-            pn.remainingSamples = std::max(0, relDur - numSamples);
-      }
-      return;
-    }
 
-    // --- Note Triggering & Advance ---
-    if (syncMode != SyncMode::Deterministic) {
-      if (patternMode == PatternMode::Clocked) {
-        // Skip over rests instantaneously; CC sequence mirrors the skip
-        int limit = (int)pattern.size();
-        while (!pattern[(size_t)patternIndex % pattern.size()] && limit-- > 0) {
+      bool isRhythmBeat =
+          rhythmPattern[(size_t)rhythmIndex % rhythmPattern.size()];
+      visualRhythmIndex.store(rhythmIndex % (int)rhythmPattern.size(),
+                              std::memory_order_relaxed);
+
+      if (syncMode != SyncMode::Deterministic) {
+        rhythmIndex = ((rhythmIndex + 1) % (int)rhythmPattern.size());
+      }
+
+      if (!isRhythmBeat) {
+        // CC rest: rhythm didn't fire this tick
+        if (ccLen > 0) {
+          const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+          for (auto &lane : ccLanes) {
+            if (!lane.holdOnRest)
+              lane.setTarget(lane.anchorValue, (float)samplesPerTick);
+          }
+        }
+        // Flex gate: a rhythm rest breaks any held notes. Give them their
+        // gate%-based duration so flushPlayingNotes expires them cleanly.
+        if (flexGate) {
+          float agp =
+              resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
+          double sr =
+              clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
+          int minDur = (int)std::ceil(sr * 0.001);
+          int relDur = std::max(minDur, (int)(samplesPerTick * agp));
+          for (auto &pn : playingNotes)
+            if (pn.remainingSamples == -1)
+              pn.remainingSamples = relDur;
+        }
+      } else {
+        // --- Note Triggering & Advance ---
+        if (syncMode != SyncMode::Deterministic) {
+          if (patternMode == PatternMode::Clocked) {
+            // Skip over rests instantaneously; CC sequence mirrors the skip
+            int limit = (int)pattern.size();
+            while (!pattern[(size_t)patternIndex % pattern.size()] &&
+                   limit-- > 0) {
+              patternIndex = ((patternIndex + 1) % actualPSteps);
+              sequenceIndex = ((sequenceIndex + 1) % (int)sequence.size());
+              if (ccLen > 0) ccIndex = (ccIndex + 1) % ccLen;
+            }
+          }
+        }
+
+        bool shouldPlay = pattern[(size_t)patternIndex % pattern.size()];
+
+        // --- CC emission (Gated: also fires on !shouldPlay as a rest) ---
+        if (ccLen > 0 && ccSeqPtr) {
+          const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+          const auto &ccStep = (*ccSeqPtr)[(size_t)(ccIndex % ccLen)];
+          if (shouldPlay) {
+            if (ccStep.empty()) {
+              for (auto &lane : ccLanes) {
+                if (!lane.holdOnRest)
+                  lane.setTarget(lane.anchorValue, (float)samplesPerTick);
+              }
+            } else {
+              for (const auto &ev : ccStep) {
+                if (const auto *cc = asCC(ev)) {
+                  for (auto &lane : ccLanes) {
+                    if (lane.ccNumber == cc->ccNumber) {
+                      lane.setTarget(cc->value, (float)samplesPerTick);
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            // Pattern rest: CC also rests this step
+            for (auto &lane : ccLanes) {
+              if (!lane.holdOnRest)
+                lane.setTarget(lane.anchorValue, (float)samplesPerTick);
+            }
+          }
+        }
+
+        // Flex gate Step 1: give finite duration to held notes absent from step.
+        if (flexGate) {
+          float agp =
+              resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
+          double sr =
+              clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
+          int minDur = (int)std::ceil(sr * 0.001);
+          int relDur = std::max(minDur, (int)(samplesPerTick * agp));
+
+          std::vector<int> stepPitches;
+          if (shouldPlay) {
+            const auto &flexStep =
+                sequence[(size_t)sequenceIndex % sequence.size()];
+            for (const auto &ev : flexStep)
+              if (const auto *n = asNote(ev))
+                stepPitches.push_back(n->noteNumber);
+          }
+
+          for (auto &pn : playingNotes) {
+            if (pn.remainingSamples != -1) continue;
+            bool present = false;
+            for (int p : stepPitches)
+              if (p == pn.noteNumber) { present = true; break; }
+            if (!present)
+              pn.remainingSamples = relDur;
+          }
+        }
+
+        if (shouldPlay) {
+          const auto &step =
+              sequence[(size_t)sequenceIndex % (size_t)sequence.size()];
+          visualPatternIndex.store(patternIndex % (int)pattern.size(),
+                                   std::memory_order_relaxed);
+
+          if (!step.empty()) {
+            lastTickPlayedNote = true;
+          }
+
+          const bool usePerNoteChannels =
+              (channelMode == 1) ||
+              (activeTuning != nullptr && !activeTuning->isIdentity());
+
+          for (const auto &ev : step) {
+            const auto *noteTrigger = asNote(ev);
+            if (!noteTrigger) continue;
+
+            // --- Fetch MPE axes ---
+            float currentX = 0.0f;
+            float currentY = 0.0f;
+            float currentZ = 0.0f;
+
+            if (noteTrigger->sourceNoteNumber != -1) {
+              currentX = noteExpressionManager.getMpeX(
+                  noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
+                  noteTrigger->sourceNoteID);
+              currentY = noteExpressionManager.getMpeY(
+                  noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
+                  noteTrigger->sourceNoteID);
+              currentZ = noteExpressionManager.getMpeZ(
+                  noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
+                  noteTrigger->sourceNoteID);
+            }
+
+            // Evaluate MPE condition at playback time.
+            // Normalize X from [-1, +1] pitch bend into MpeCondition's [0, 1] range.
+            if (!noteTrigger->mpeCondition.isPassThrough() &&
+                noteTrigger->sourceNoteNumber != -1) {
+              const float cxNorm =
+                  std::clamp((currentX + 1.0f) * 0.5f, 0.0f, 1.0f);
+              if (!noteTrigger->mpeCondition.passes(cxNorm, currentY, currentZ)) {
+                continue;  // condition not met — note becomes a rest this tick
+              }
+            }
+
+            // --- MPE matrix deltas ---
+            float velDelta =
+                resolveMacroFloat(macroMpeVelX, mpeVelocity.x, -1.0f, 1.0f) * currentX +
+                resolveMacroFloat(macroMpeVelY, mpeVelocity.y, -1.0f, 1.0f) * currentY +
+                resolveMacroFloat(macroMpeVelZ, mpeVelocity.z, -1.0f, 1.0f) * currentZ;
+            float ratchetDelta =
+                resolveMacroFloat(macroMpeRatX, mpeRatchet.x, -1.0f, 1.0f) * currentX +
+                resolveMacroFloat(macroMpeRatY, mpeRatchet.y, -1.0f, 1.0f) * currentY +
+                resolveMacroFloat(macroMpeRatZ, mpeRatchet.z, -1.0f, 1.0f) * currentZ;
+            float gateDelta =
+                resolveMacroFloat(macroMpeGateX, mpeGate.x, -1.0f, 1.0f) * currentX +
+                resolveMacroFloat(macroMpeGateY, mpeGate.y, -1.0f, 1.0f) * currentY +
+                resolveMacroFloat(macroMpeGateZ, mpeGate.z, -1.0f, 1.0f) * currentZ;
+            float octaveDelta =
+                resolveMacroFloat(macroMpeOctX, mpeOctave.x, -1.0f, 1.0f) * currentX +
+                resolveMacroFloat(macroMpeOctY, mpeOctave.y, -1.0f, 1.0f) * currentY +
+                resolveMacroFloat(macroMpeOctZ, mpeOctave.z, -1.0f, 1.0f) * currentZ;
+
+            int finalNoteNumber = std::clamp(
+                noteTrigger->noteNumber +
+                    (int)std::round(std::clamp(octaveDelta, -1.0f, 1.0f) * 3.0f) * 12,
+                0, 127);
+            int ratchetCount =
+                1 + (int)std::floor(std::clamp(ratchetDelta, 0.0f, 1.0f) * 3.0f);
+
+            // --- Humanize Calculation ---
+            float actualHumTiming =
+                resolveMacroFloat(macroHumTiming, humTiming, 0.0f, 1.0f);
+            float actualHumVelocity =
+                resolveMacroFloat(macroHumVelocity, humVelocity, 0.0f, 1.0f);
+            float actualHumGate =
+                resolveMacroFloat(macroHumGate, humGate, 0.0f, 1.0f);
+
+            float vIntermediate =
+                std::clamp(noteTrigger->velocity + velDelta, 0.0f, 1.0f);
+            float finalVelocity = std::clamp(
+                vIntermediate + actualHumVelocity * (rng.nextFloat() - 0.5f),
+                0.0f, 1.0f);
+
+            // Flex-gate notes are always immediate (no timing jitter).
+            double jitterPpq =
+                rng.nextDouble() * actualHumTiming * 0.5 * division;
+            int tJitter =
+                flexGate ? 0 : (int)(jitterPpq * clockManager.getSamplesPerPpq());
+
+            double divSamples = division * clockManager.getSamplesPerPpq();
+            float actualGatePercent =
+                resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
+            float humJitter = actualHumGate * (rng.nextFloat() - 0.5f) * 1.5f;
+            float finalGateFactor =
+                std::clamp(actualGatePercent + humJitter + gateDelta, 0.01f, 1.50f);
+            double sampleRate =
+                clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
+            int minDuration = (int)std::ceil(sampleRate * 0.001);
+            int duration =
+                std::max(minDuration, (int)(divSamples * finalGateFactor));
+            int subDuration = std::max(minDuration, duration / ratchetCount);
+
+            if (flexGate) {
+              bool extended = false;
+              for (auto &pn : playingNotes) {
+                if (pn.noteNumber == finalNoteNumber &&
+                    pn.remainingSamples == -1) {
+                  extended = true;
+                  break;
+                }
+              }
+              if (extended) continue;
+            }
+
+            // In fixed mode, cancel any stale pending note for the same pitch.
+            if (!usePerNoteChannels) {
+              pendingNoteOns.erase(
+                  std::remove_if(pendingNoteOns.begin(), pendingNoteOns.end(),
+                                 [noteNum = finalNoteNumber,
+                                  ch = outputChannel](const PendingNoteOn &p) {
+                                   return p.noteNumber == noteNum &&
+                                          p.channel == ch;
+                                 }),
+                  pendingNoteOns.end());
+            }
+
+            // ── Combined pitch bend: microtone offset + live input pitch bend ──
+            float tuningOffsetSemitones = 0.0f;
+            if (activeTuning != nullptr && !activeTuning->isIdentity()) {
+              tuningOffsetSemitones =
+                  activeTuning->centsDeviation[(size_t)finalNoteNumber] /
+                  100.0f;
+            }
+            float inputBendSemitones =
+                passExpressions ? (currentX * 48.0f) : 0.0f;
+            float totalPitchBend = tuningOffsetSemitones + inputBendSemitones;
+            bool emitTuning =
+                (totalPitchBend != 0.0f || usePerNoteChannels);
+
+            // Ratchet emission loop: fire in-block notes via fireSingleNote
+            // and defer out-of-block notes WITHOUT allocating channels early.
+            for (int ri = 0; ri < ratchetCount; ++ri) {
+              int subSamplePos = tJitter + ri * subDuration;
+              int32_t subNoteID = noteIDCounter.fetch_add(1);
+
+              if (subSamplePos >= numSamples) {
+                pendingNoteOns.push_back(
+                    {outputChannel, finalNoteNumber, finalVelocity, subNoteID,
+                     totalPitchBend, currentZ, currentY,
+                     passExpressions && ri == 0, emitTuning, subSamplePos,
+                     subDuration});
+                continue;
+              }
+
+              fireSingleNote(collector, numSamples, finalNoteNumber,
+                             finalVelocity, subNoteID, totalPitchBend, currentZ,
+                             currentY, passExpressions && ri == 0, emitTuning,
+                             usePerNoteChannels, subSamplePos, subDuration,
+                             flexGate);
+            }
+          }
+        }
+
+        if (syncMode != SyncMode::Deterministic) {
+          // Advance to prepare for next rhythm beat
           patternIndex = ((patternIndex + 1) % actualPSteps);
           sequenceIndex = ((sequenceIndex + 1) % (int)sequence.size());
           if (ccLen > 0) ccIndex = (ccIndex + 1) % ccLen;
         }
       }
-    }
-
-    bool shouldPlay = pattern[(size_t)patternIndex % pattern.size()];
-
-    // --- CC emission (Gated: also fires on !shouldPlay as a rest) ---
-    if (ccLen > 0 && ccSeqPtr) {
-      const auto &ccStep = (*ccSeqPtr)[(size_t)(ccIndex % ccLen)];
-      if (shouldPlay) {
-        if (ccStep.empty()) {
-          for (auto &lane : ccLanes) {
-            if (!lane.holdOnRest)
-              lane.setTarget(lane.anchorValue, (float)samplesPerTick);
-          }
-        } else {
-          for (const auto &ev : ccStep) {
-            if (const auto *cc = asCC(ev)) {
-              for (auto &lane : ccLanes) {
-                if (lane.ccNumber == cc->ccNumber) {
-                  lane.setTarget(cc->value, (float)samplesPerTick);
-                  break;
-                }
-              }
-            }
-          }
-        }
-      } else {
-        // Pattern rest: CC also rests this step
-        for (auto &lane : ccLanes) {
-          if (!lane.holdOnRest)
-            lane.setTarget(lane.anchorValue, (float)samplesPerTick);
-        }
-      }
-    }
-
-    // Flex gate Step 1: at each rhythm beat, give finite duration to any
-    // indefinitely-held notes whose pitch is absent from the current step
-    // (including pattern rests where shouldPlay is false). This must run
-    // before the per-note loop so the notes are still in playingNotes when
-    // the extend check runs.
-    if (flexGate) {
-      float agp = resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
-      double sr = clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
-      int minDur = (int)std::ceil(sr * 0.001);
-      int relDur = std::max(minDur, (int)(samplesPerTick * agp));
-
-      std::vector<int> stepPitches;
-      if (shouldPlay) {
-        const auto &flexStep =
-            sequence[(size_t)sequenceIndex % sequence.size()];
-        for (const auto &ev : flexStep)
-          if (const auto *n = asNote(ev))
-            stepPitches.push_back(n->noteNumber);
-      }
-
-      for (auto &pn : playingNotes) {
-        if (pn.remainingSamples != -1) continue;
-        bool present = false;
-        for (int p : stepPitches)
-          if (p == pn.noteNumber) { present = true; break; }
-        if (!present)
-          pn.remainingSamples = std::max(0, relDur - numSamples);
-      }
-    }
-
-    if (shouldPlay) {
-      const auto &step =
-          sequence[(size_t)sequenceIndex % (size_t)sequence.size()];
-      visualPatternIndex = patternIndex % (int)pattern.size();
-
-      if (!step.empty()) {
-        lastTickPlayedNote = true;
-      }
-
-      for (const auto &ev : step) {
-        const auto *noteTrigger = asNote(ev);
-        if (!noteTrigger) continue;  // CC events not handled here (Phase 3)
-
-        // Evaluate MPE condition at playback time.
-        // isPassThrough() fast-exits for notes with no filter upstream.
-        if (!noteTrigger->mpeCondition.isPassThrough() &&
-            noteTrigger->sourceNoteNumber != -1) {
-          const float cx = noteExpressionManager.getMpeX(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-          const float cy = noteExpressionManager.getMpeY(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-          const float cz = noteExpressionManager.getMpeZ(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-          if (!noteTrigger->mpeCondition.passes(cx, cy, cz)) {
-            continue;  // condition not met — note becomes a rest this tick
-          }
-        }
-
-        // --- Fetch MPE axes ---
-        float currentX = 0.0f;
-        float currentY = 0.0f;
-        float currentZ = 0.0f;
-
-        if (noteTrigger->sourceNoteNumber != -1) {
-          currentX = noteExpressionManager.getMpeX(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-          currentY = noteExpressionManager.getMpeY(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-          currentZ = noteExpressionManager.getMpeZ(
-              noteTrigger->sourceChannel, noteTrigger->sourceNoteNumber,
-              noteTrigger->sourceNoteID);
-        }
-
-        // --- MPE matrix deltas ---
-        float velDelta =
-            resolveMacroFloat(macroMpeVelX, mpeVelocity.x, -1.0f, 1.0f) * currentX +
-            resolveMacroFloat(macroMpeVelY, mpeVelocity.y, -1.0f, 1.0f) * currentY +
-            resolveMacroFloat(macroMpeVelZ, mpeVelocity.z, -1.0f, 1.0f) * currentZ;
-        float ratchetDelta =
-            resolveMacroFloat(macroMpeRatX, mpeRatchet.x, -1.0f, 1.0f) * currentX +
-            resolveMacroFloat(macroMpeRatY, mpeRatchet.y, -1.0f, 1.0f) * currentY +
-            resolveMacroFloat(macroMpeRatZ, mpeRatchet.z, -1.0f, 1.0f) * currentZ;
-        float gateDelta =
-            resolveMacroFloat(macroMpeGateX, mpeGate.x, -1.0f, 1.0f) * currentX +
-            resolveMacroFloat(macroMpeGateY, mpeGate.y, -1.0f, 1.0f) * currentY +
-            resolveMacroFloat(macroMpeGateZ, mpeGate.z, -1.0f, 1.0f) * currentZ;
-        float octaveDelta =
-            resolveMacroFloat(macroMpeOctX, mpeOctave.x, -1.0f, 1.0f) * currentX +
-            resolveMacroFloat(macroMpeOctY, mpeOctave.y, -1.0f, 1.0f) * currentY +
-            resolveMacroFloat(macroMpeOctZ, mpeOctave.z, -1.0f, 1.0f) * currentZ;
-
-        int finalNoteNumber = std::clamp(
-            noteTrigger->noteNumber +
-                (int)std::round(std::clamp(octaveDelta, -1.0f, 1.0f) * 3.0f) * 12,
-            0, 127);
-        int ratchetCount =
-            1 + (int)std::floor(std::clamp(ratchetDelta, 0.0f, 1.0f) * 3.0f);
-
-        // --- Humanize Calculation ---
-        float actualHumTiming =
-            resolveMacroFloat(macroHumTiming, humTiming, 0.0f, 1.0f);
-        float actualHumVelocity =
-            resolveMacroFloat(macroHumVelocity, humVelocity, 0.0f, 1.0f);
-        float actualHumGate =
-            resolveMacroFloat(macroHumGate, humGate, 0.0f, 1.0f);
-
-        // --- 1. Base Velocity + MPE delta ---
-        float vIntermediate = std::clamp(noteTrigger->velocity + velDelta, 0.0f, 1.0f);
-
-        // --- 2. Humanize Velocity ---
-        float finalVelocity = std::clamp(
-            vIntermediate + actualHumVelocity * (rng.nextFloat() - 0.5f),
-            0.0f, 1.0f);
-
-        // --- Humanize Timing & Gate ---
-        // Timing jitter: positive-only, up to +50% of the division.
-        // actualHumTiming=1 → uniform delay in [0, 0.5 divisions].
-        double jitterPpq = rng.nextDouble() * actualHumTiming * 0.5 * division;
-        int tJitter = (int)(jitterPpq * clockManager.getSamplesPerPpq());
-
-        // Gate duration: base from gatePercent, MPE gate delta + humanize jitter.
-        double divSamples = division * clockManager.getSamplesPerPpq();
-        float actualGatePercent =
-            resolveMacroFloat(macroGatePercent, gatePercent, 0.01f, 1.50f);
-        float humJitter = actualHumGate * (rng.nextFloat() - 0.5f) * 1.5f;
-        float finalGateFactor =
-            std::clamp(actualGatePercent + humJitter + gateDelta, 0.01f, 1.50f);
-        double sampleRate =
-            clockManager.getSamplesPerPpq() * clockManager.getBPM() / 60.0;
-        int minDuration = (int)std::ceil(sampleRate * 0.001);
-        int duration =
-            std::max(minDuration, (int)(divSamples * finalGateFactor));
-        int subDuration = std::max(minDuration, duration / ratchetCount);
-
-        // Flex gate: if this pitch is indefinitely held from the previous
-        // step, skip the note-on and leave it held (Step 1 above already
-        // released any notes whose pitch is absent this step).
-        if (flexGate) {
-          bool extended = false;
-          for (auto &pn : playingNotes) {
-            if (pn.noteNumber == finalNoteNumber &&
-                pn.remainingSamples == -1) {
-              extended = true;
-              break;
-            }
-          }
-          if (extended) continue;
-        }
-
-        // Calculate a new noteID if possible (for CLAP tracking)
-        int32_t outNoteID = noteIDCounter.fetch_add(1);
-
-        // tJitter < numSamples here (deferred path handles the rest, see below).
-        int finalSamplePos = tJitter;
-
-        int usedChannel = outputChannel;
-
-        const bool usePerNoteChannels =
-            (channelMode == 1) ||
-            (activeTuning != nullptr && !activeTuning->isIdentity());
-
-        if (usePerNoteChannels) {
-          auto allocation = mptAllocator.allocate(outNoteID);
-          usedChannel =
-              allocation.first + 1;  // slot 0 -> channel 2 (via collector)
-
-          if (allocation.second != -1) {
-            // Stolen slot! Kill the old note immediately at the new note's
-            // onset.
-            auto itC = playingNotes.begin();
-            while (itC != playingNotes.end()) {
-              if (itC->noteID == allocation.second) {
-                collector.addNoteOff(itC->channel, itC->noteNumber, 0.0f,
-                                     finalSamplePos, itC->noteID);
-                itC = playingNotes.erase(itC);
-                break;  // noteID is unique, so we can stop
-              }
-              ++itC;
-            }
-          }
-        } else {
-          // Fixed mode: Kill any active note of the SAME pitch on this channel
-          // to avoid overlapping identical notes causing stuck notes or clicks.
-          // We clear ALL such notes just in case.
-          auto itC = playingNotes.begin();
-          while (itC != playingNotes.end()) {
-            if (itC->channel == usedChannel &&
-                itC->noteNumber == finalNoteNumber) {
-              collector.addNoteOff(itC->channel, itC->noteNumber, 0.0f,
-                                   finalSamplePos, itC->noteID);
-              itC = playingNotes.erase(itC);
-            } else {
-              ++itC;
-            }
-          }
-          // Also cancel any pending (deferred) note for the same pitch so that
-          // a retrigger does not cause a stale note-on in a future block.
-          pendingNoteOns.erase(
-              std::remove_if(pendingNoteOns.begin(), pendingNoteOns.end(),
-                             [noteNum = finalNoteNumber,
-                              ch = usedChannel](const PendingNoteOn &p) {
-                               return p.noteNumber == noteNum && p.channel == ch;
-                             }),
-              pendingNoteOns.end());
-        }
-
-        // ── Combined pitch bend: microtone offset + input pitch bend ──
-        float tuningOffsetSemitones = 0.0f;
-        if (activeTuning != nullptr && !activeTuning->isIdentity()) {
-          tuningOffsetSemitones =
-              activeTuning->centsDeviation[(size_t)noteTrigger->noteNumber] /
-              100.0f;
-        }
-        float inputBendSemitones =
-            passExpressions ? (noteTrigger->mpeX * 48.0f) : 0.0f;
-        float totalPitchBend = tuningOffsetSemitones + inputBendSemitones;
-
-        // If timing jitter exceeds the current block, push all ratchet notes to
-        // the pending queue. Flex-gate notes are always immediate.
-        if (tJitter >= numSamples && !flexGate) {
-          for (int ri = 0; ri < ratchetCount; ++ri) {
-            int32_t subNoteID =
-                (ri == 0) ? outNoteID : noteIDCounter.fetch_add(1);
-            pendingNoteOns.push_back(
-                {usedChannel, finalNoteNumber, finalVelocity, subNoteID,
-                 totalPitchBend, currentZ, currentY, passExpressions,
-                 /*emitTuning=*/(totalPitchBend != 0.0f || usePerNoteChannels),
-                 tJitter + ri * subDuration, subDuration});
-          }
-          continue;
-        }
-
-        // Ratchet emission loop: emit 1..ratchetCount evenly-spaced notes.
-        // Notes whose subSamplePos overflows the current block go to pending.
-        for (int ri = 0; ri < ratchetCount; ++ri) {
-          int subSamplePos = finalSamplePos + ri * subDuration;
-
-          if (subSamplePos >= numSamples) {
-            int32_t subNoteID = noteIDCounter.fetch_add(1);
-            pendingNoteOns.push_back(
-                {usedChannel, finalNoteNumber, finalVelocity, subNoteID,
-                 totalPitchBend, currentZ, currentY,
-                 passExpressions && ri == 0,
-                 /*emitTuning=*/(totalPitchBend != 0.0f || usePerNoteChannels),
-                 subSamplePos, subDuration});
-            continue;
-          }
-
-          int32_t subNoteID =
-              (ri == 0) ? outNoteID : noteIDCounter.fetch_add(1);
-
-          // Apply tuning before NoteOn (MIDI requires this ordering).
-          if (totalPitchBend != 0.0f || usePerNoteChannels) {
-            collector.addNoteExpression(
-                usedChannel, finalNoteNumber, NoteExpressionType::Tuning,
-                totalPitchBend, subSamplePos, subNoteID);
-          }
-
-          // Pressure and timbre pass-through on first ratchet note only.
-          if (passExpressions && ri == 0) {
-            if (currentZ > 0.001f) {
-              collector.addNoteExpression(usedChannel, finalNoteNumber,
-                                          NoteExpressionType::Pressure,
-                                          currentZ, subSamplePos, subNoteID);
-            }
-            if (currentY > 0.001f) {
-              collector.addNoteExpression(usedChannel, finalNoteNumber,
-                                          NoteExpressionType::Brightness,
-                                          currentY, subSamplePos, subNoteID);
-            }
-          }
-
-          collector.addNoteOn(usedChannel, finalNoteNumber, finalVelocity,
-                              subSamplePos, subNoteID);
-
-          int scheduledSamples;
-          if (flexGate) {
-            scheduledSamples = -1;
-          } else {
-            int subNoteEndSample = subSamplePos + subDuration;
-            scheduledSamples = std::max(0, subNoteEndSample - numSamples);
-          }
-          playingNotes.push_back(
-              {usedChannel, finalNoteNumber, subNoteID, scheduledSamples});
-        }
-      }
-    }
-
-    if (syncMode != SyncMode::Deterministic) {
-      // Advance to prepare for next rhythm beat
-      patternIndex = ((patternIndex + 1) % actualPSteps);
-      sequenceIndex = ((sequenceIndex + 1) % (int)sequence.size());
-      if (ccLen > 0) ccIndex = (ccIndex + 1) % ccLen;
     }
   }
 
@@ -1225,8 +1267,8 @@ void MidiOutNode::saveNodeState(juce::XmlElement *xml) {
     xml->setAttribute("rBeats", rBeats);
     xml->setAttribute("rOffset", rOffset);
 
-    xml->setAttribute("syncMode", static_cast<int>(syncMode));
-    xml->setAttribute("patternMode", static_cast<int>(patternMode));
+    xml->setAttribute("syncMode", ui_syncMode);
+    xml->setAttribute("patternMode", ui_patternMode);
     xml->setAttribute("patternResetOnRelease", patternResetOnRelease ? 1 : 0);
     xml->setAttribute("rhythmResetOnRelease", rhythmResetOnRelease ? 1 : 0);
     xml->setAttribute("clockDivisionIndex", clockDivisionIndex);
@@ -1254,6 +1296,20 @@ void MidiOutNode::saveNodeState(juce::XmlElement *xml) {
     xml->setAttribute("gatePercent", gatePercent);
     xml->setAttribute("flexGate", flexGate ? 1 : 0);
     xml->setAttribute("tempoScale", tempoScale);
+    {
+      const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+      if (!ccLanes.empty()) {
+        auto *lanesXml = xml->createNewChildElement("CCLanes");
+        for (const auto &lane : ccLanes) {
+          auto *laneXml = lanesXml->createNewChildElement("CCLane");
+          laneXml->setAttribute("cc", lane.ccNumber);
+          laneXml->setAttribute("anchor", lane.anchorValue);
+          laneXml->setAttribute("hold", lane.holdOnRest ? 1 : 0);
+          laneXml->setAttribute("slew", lane.slewAmount);
+          laneXml->setAttribute("name", lane.name);
+        }
+      }
+    }
     saveMacroBindings(xml);
   }
 }
@@ -1283,7 +1339,7 @@ void MidiOutNode::loadNodeState(juce::XmlElement *xml) {
     rhythmResetOnRelease = xml->getIntAttribute("rhythmResetOnRelease", 1) != 0;
     clockDivisionIndex = xml->getIntAttribute("clockDivisionIndex", 5);
     triplet = xml->getIntAttribute("triplet", 0) != 0;
-    outputChannel = xml->getIntAttribute("outputChannel", 0);
+    outputChannel = std::clamp(xml->getIntAttribute("outputChannel", 0), 0, 15);
 
     mpeVelocity.x = (float)xml->getDoubleAttribute("mpeVelX", 0.0);
     mpeVelocity.y = (float)xml->getDoubleAttribute("mpeVelY", 0.0);
@@ -1339,6 +1395,26 @@ void MidiOutNode::loadNodeState(juce::XmlElement *xml) {
       }
     }
     loadMacroBindings(xml);
+
+    // Restore CC lane settings (anchor, holdOnRest, slew, display name).
+    if (auto *lanesXml = xml->getChildByName("CCLanes")) {
+      const juce::SpinLock::ScopedLockType sl(ccLanesLock);
+      ccLanes.clear();
+      for (auto *laneXml : lanesXml->getChildIterator()) {
+        CCLaneState lane;
+        lane.ccNumber = std::clamp(laneXml->getIntAttribute("cc", 0), 0, 127);
+        lane.anchorValue = std::clamp(
+            static_cast<float>(laneXml->getDoubleAttribute("anchor", 0.0)),
+            0.0f, 1.0f);
+        lane.holdOnRest = laneXml->getIntAttribute("hold", 1) != 0;
+        lane.slewAmount = std::clamp(
+            static_cast<float>(laneXml->getDoubleAttribute("slew", 0.0)), 0.0f,
+            1.0f);
+        lane.name = laneXml->getStringAttribute("name",
+                                                "CC " + juce::String(lane.ccNumber));
+        ccLanes.push_back(lane);
+      }
+    }
 
     // Sync UI proxies
     ui_syncMode = static_cast<int>(syncMode);

@@ -10,6 +10,7 @@ class CustomMacroSlider : public juce::Slider {
   std::function<void()> onRightClick;
 
   // Wired by NodeBlock to enable alt+drag intensity binding
+  juce::CriticalSection *graphLockPtr = nullptr;
   int *selectedMacroPtr = nullptr;
   MacroParam *macroParamRef = nullptr;
   std::function<int()> getNextFreeMacro;                   // → free macro index or -1
@@ -236,16 +237,31 @@ class CustomMacroSlider : public juce::Slider {
   }
 
   void applyIntensity(float intensity) {
-    auto &bindings = macroParamRef->bindings;
-    auto it =
-        std::find_if(bindings.begin(), bindings.end(),
-                     [this](const MacroBinding &b) {
-                       return b.macroIndex == altDragMacroIndex;
-                     });
-    if (it == bindings.end()) {
-      bindings.push_back({altDragMacroIndex, intensity});
+    if (graphLockPtr != nullptr) {
+      const juce::ScopedLock sl(*graphLockPtr);
+      auto &bindings = macroParamRef->bindings;
+      auto it =
+          std::find_if(bindings.begin(), bindings.end(),
+                       [this](const MacroBinding &b) {
+                         return b.macroIndex == altDragMacroIndex;
+                       });
+      if (it == bindings.end()) {
+        bindings.push_back({altDragMacroIndex, intensity});
+      } else {
+        it->intensity = intensity;
+      }
     } else {
-      it->intensity = intensity;
+      auto &bindings = macroParamRef->bindings;
+      auto it =
+          std::find_if(bindings.begin(), bindings.end(),
+                       [this](const MacroBinding &b) {
+                         return b.macroIndex == altDragMacroIndex;
+                       });
+      if (it == bindings.end()) {
+        bindings.push_back({altDragMacroIndex, intensity});
+      } else {
+        it->intensity = intensity;
+      }
     }
 
     bindingModified = true;
@@ -265,6 +281,7 @@ class CustomMacroButton : public juce::TextButton {
   std::function<void()> onRightClick;
 
   // Wired by NodeBlock to enable alt+click intensity binding
+  juce::CriticalSection *graphLockPtr = nullptr;
   int *selectedMacroPtr = nullptr;
   MacroParam *macroParamRef = nullptr;
   std::function<int()> getNextFreeMacro;
@@ -320,17 +337,25 @@ class CustomMacroButton : public juce::TextButton {
       return;
     }
 
-    auto &bindings = macroParamRef->bindings;
-    auto it =
-        std::find_if(bindings.begin(), bindings.end(),
-                     [macroIdx](const MacroBinding &b) {
-                       return b.macroIndex == macroIdx;
-                     });
-    if (it == bindings.end()) {
-      bindings.push_back({macroIdx, 1.0f});
+    auto toggleBinding = [this, macroIdx]() {
+      auto &bindings = macroParamRef->bindings;
+      auto it =
+          std::find_if(bindings.begin(), bindings.end(),
+                       [macroIdx](const MacroBinding &b) {
+                         return b.macroIndex == macroIdx;
+                       });
+      if (it == bindings.end()) {
+        bindings.push_back({macroIdx, 1.0f});
+      } else {
+        // Toggle: flip between +1 and removed
+        bindings.erase(it);
+      }
+    };
+    if (graphLockPtr != nullptr) {
+      const juce::ScopedLock sl(*graphLockPtr);
+      toggleBinding();
     } else {
-      // Toggle: flip between +1 and removed
-      bindings.erase(it);
+      toggleBinding();
     }
 
     if (onMappingChanged) {
@@ -347,6 +372,7 @@ class CustomMacroComboBox : public juce::ComboBox {
   std::function<void()> onRightClick;
 
   // Wired by NodeBlock to enable alt+click intensity binding
+  juce::CriticalSection *graphLockPtr = nullptr;
   int *selectedMacroPtr = nullptr;
   MacroParam *macroParamRef = nullptr;
   std::function<int()> getNextFreeMacro;
@@ -398,31 +424,37 @@ class CustomMacroComboBox : public juce::ComboBox {
       return;
     }
 
-    auto &bindings = macroParamRef->bindings;
     int macroIdx = (selectedMacroPtr != nullptr) ? *selectedMacroPtr : -1;
-
-    if (macroIdx == -1) {
-      // No macro selected: clear all bindings if any exist, else grab a free one
-      if (!bindings.empty()) {
-        bindings.clear();
-      } else {
-        if (getNextFreeMacro) {
-          macroIdx = getNextFreeMacro();
+    auto mutateBindings = [this, macroIdx]() mutable {
+      auto &bindings = macroParamRef->bindings;
+      if (macroIdx == -1) {
+        if (!bindings.empty()) {
+          bindings.clear();
+        } else {
+          if (getNextFreeMacro) {
+            macroIdx = getNextFreeMacro();
+          }
+          if (macroIdx >= 0) {
+            bindings.push_back({macroIdx, 1.0f});
+          }
         }
-        if (macroIdx >= 0) {
+      } else {
+        auto it = std::find_if(bindings.begin(), bindings.end(),
+                               [macroIdx](const MacroBinding &b) {
+                                 return b.macroIndex == macroIdx;
+                               });
+        if (it == bindings.end()) {
           bindings.push_back({macroIdx, 1.0f});
+        } else {
+          bindings.erase(it);
         }
       }
+    };
+    if (graphLockPtr != nullptr) {
+      const juce::ScopedLock sl(*graphLockPtr);
+      mutateBindings();
     } else {
-      auto it = std::find_if(bindings.begin(), bindings.end(),
-                             [macroIdx](const MacroBinding &b) {
-                               return b.macroIndex == macroIdx;
-                             });
-      if (it == bindings.end()) {
-        bindings.push_back({macroIdx, 1.0f});
-      } else {
-        bindings.erase(it);
-      }
+      mutateBindings();
     }
 
     if (onMappingChanged) {

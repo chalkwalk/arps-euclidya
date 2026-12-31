@@ -37,10 +37,12 @@ SettingsPanel::SettingsPanel(ArpsEuclidyaProcessor &p) : processor(p) {
     auto flags = juce::FileBrowserComponent::canSelectDirectories |
                  juce::FileBrowserComponent::openMode;
 
-    fileChooser->launchAsync(flags, [this](const juce::FileChooser &fc) {
+    juce::Component::SafePointer<SettingsPanel> safeThis(this);
+    fileChooser->launchAsync(flags, [safeThis](const juce::FileChooser &fc) {
+      if (safeThis == nullptr) return;
       if (fc.getResult().isDirectory()) {
         juce::String path = fc.getResult().getFullPathName();
-        libraryRootEditor.setText(path);
+        safeThis->libraryRootEditor.setText(path);
         AppSettings::getInstance().setPatchLibraryRoot(path);
       }
     });

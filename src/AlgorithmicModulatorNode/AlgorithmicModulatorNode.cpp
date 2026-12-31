@@ -34,8 +34,15 @@ AlgorithmicModulatorNode::AlgorithmicModulatorNode() {
   ensureCustomValues();
 }
 
+void AlgorithmicModulatorNode::parameterChanged() {
+  GraphNode::parameterChanged();
+  length = std::clamp(length, 1, 64);
+  ensureCustomValues();
+}
+
 void AlgorithmicModulatorNode::ensureCustomValues() {
-  customValues.resize((size_t)std::max(1, length), 0.5f);
+  const juce::SpinLock::ScopedLockType sl(customValuesLock);
+  customValues.resize((size_t)std::clamp(length, 1, 64), 0.5f);
 }
 
 NodeLayout AlgorithmicModulatorNode::getLayout() const {
@@ -171,11 +178,13 @@ void AlgorithmicModulatorNode::process() {
           normalValue = prevValue;
           break;
         }
-        case Custom:
+        case Custom: {
+          const juce::SpinLock::ScopedLockType sl(customValuesLock);
           normalValue = (i < (int)customValues.size())
                             ? std::clamp(customValues[(size_t)i], 0.0f, 1.0f)
                             : 0.5f;
           break;
+        }
         default:
           normalValue = 0.0f;
           break;
@@ -212,10 +221,13 @@ void AlgorithmicModulatorNode::saveNodeState(juce::XmlElement *xml) {
 
   // Serialise customValues as comma-separated floats
   juce::String cvStr;
-  for (size_t i = 0; i < customValues.size(); ++i) {
-    if (i > 0)
-      cvStr += ",";
-    cvStr += juce::String(customValues[i], 4);
+  {
+    const juce::SpinLock::ScopedLockType sl(customValuesLock);
+    for (size_t i = 0; i < customValues.size(); ++i) {
+      if (i > 0)
+        cvStr += ",";
+      cvStr += juce::String(customValues[i], 4);
+    }
   }
   xml->setAttribute("customValues", cvStr);
 
@@ -226,22 +238,30 @@ void AlgorithmicModulatorNode::loadNodeState(juce::XmlElement *xml) {
   if (!xml)
     return;
 
-  algorithm = xml->getIntAttribute("algorithm", 0);
-  ccNumber = xml->getIntAttribute("ccNumber", 1);
-  length = xml->getIntAttribute("length", 8);
-  rangeMin = (float)xml->getDoubleAttribute("rangeMin", 0.0);
-  rangeMax = (float)xml->getDoubleAttribute("rangeMax", 1.0);
-  steps = xml->getIntAttribute("steps", 8);
-  beats = xml->getIntAttribute("beats", 4);
-  offset = xml->getIntAttribute("offset", 0);
+  algorithm = std::clamp(xml->getIntAttribute("algorithm", 0), 0, 7);
+  ccNumber = std::clamp(xml->getIntAttribute("ccNumber", 1), 0, 127);
+  length = std::clamp(xml->getIntAttribute("length", 8), 1, 64);
+  double rMin = xml->getDoubleAttribute("rangeMin", 0.0);
+  double rMax = xml->getDoubleAttribute("rangeMax", 1.0);
+  rangeMin = std::isfinite(rMin) ? std::clamp((float)rMin, 0.0f, 1.0f) : 0.0f;
+  rangeMax = std::isfinite(rMax) ? std::clamp((float)rMax, 0.0f, 1.0f) : 1.0f;
+  steps = std::clamp(xml->getIntAttribute("steps", 8), 1, 64);
+  beats = std::clamp(xml->getIntAttribute("beats", 4), 1, steps);
+  offset = std::clamp(xml->getIntAttribute("offset", 0), -steps, steps);
 
-  customValues.clear();
-  juce::String cvStr = xml->getStringAttribute("customValues");
-  if (cvStr.isNotEmpty()) {
-    juce::StringArray tokens;
-    tokens.addTokens(cvStr, ",", "");
-    for (const auto &t : tokens) {
-      customValues.push_back(std::clamp(t.getFloatValue(), 0.0f, 1.0f));
+  {
+    const juce::SpinLock::ScopedLockType sl(customValuesLock);
+    customValues.clear();
+    juce::String cvStr = xml->getStringAttribute("customValues");
+    if (cvStr.isNotEmpty()) {
+      juce::StringArray tokens;
+      tokens.addTokens(cvStr, ",", "");
+      for (const auto &t : tokens) {
+        if ((int)customValues.size() >= 64) {
+          break;
+        }
+        customValues.push_back(std::clamp(t.getFloatValue(), 0.0f, 1.0f));
+      }
     }
   }
   ensureCustomValues();

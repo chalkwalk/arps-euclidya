@@ -27,6 +27,7 @@ class AlgorithmicModulatorNode : public GraphNode {
   int getDeclaredCCNumber() const override { return ccNumber; }
 
   void process() override;
+  void parameterChanged() override;
   NodeLayout getLayout() const override;
   std::unique_ptr<juce::Component> createCustomComponent(
       const juce::String &name,
@@ -46,6 +47,7 @@ class AlgorithmicModulatorNode : public GraphNode {
   int offset = 0;         // 0..63  (Euclidean)
 
   // Per-step values for Custom algorithm (length-sized, 0..1)
+  mutable juce::SpinLock customValuesLock;
   std::vector<float> customValues;
 
   // --- Macro params ---

@@ -19,8 +19,12 @@ class DiagnosticNode : public GraphNode {
       const juce::String &name,
       juce::AudioProcessorValueTreeState *apvts = nullptr) override;
 
-  const NoteSequence &getLatestSequence() const { return latestSequence; }
+  NoteSequence getLatestSequence() const {
+    const juce::SpinLock::ScopedLockType sl(seqLock);
+    return latestSequence;
+  }
 
  private:
+  mutable juce::SpinLock seqLock;
   NoteSequence latestSequence;
 };

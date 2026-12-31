@@ -7,6 +7,9 @@ void ClockManager::update(juce::AudioPlayHead *playHead, int samplesPerBlock,
                           double sampleRate) {
   tickFlag = false;
   lastSampleRate = sampleRate;
+  if (phaseResetRequested.exchange(false, std::memory_order_acquire)) {
+    lastPpqPosition = -1.0;
+  }
 
   juce::Optional<juce::AudioPlayHead::PositionInfo> info;
   if (!useInternalTransport && playHead != nullptr) {
@@ -25,7 +28,11 @@ void ClockManager::update(juce::AudioPlayHead *playHead, int samplesPerBlock,
   if (hostUsable && info->getIsPlaying()) {
     hostPlaying = true;
     if (info->getBpm().hasValue()) {
-      currentBPM = *info->getBpm();
+      const double hostBpm = *info->getBpm();
+      if (hostBpm > 0.0 && std::isfinite(hostBpm)) {
+        currentBPM.store(juce::jlimit(20.0, 300.0, hostBpm),
+                         std::memory_order_relaxed);
+      }
     }
 
     if (info->getPpqPosition().hasValue()) {
@@ -52,7 +59,8 @@ void ClockManager::update(juce::AudioPlayHead *playHead, int samplesPerBlock,
     // Fallback: Continue unified timeline from BPM while host is stopped
     lastPpqPosition = -1.0;
     if (sampleRate > 0) {
-      double samplesPerBeat = (sampleRate * 60.0) / currentBPM;
+      double samplesPerBeat =
+          (sampleRate * 60.0) / currentBPM.load(std::memory_order_relaxed);
       double beatsElapsed = (double)samplesPerBlock / samplesPerBeat;
       cumulativePpq += beatsElapsed;
     }
@@ -63,7 +71,8 @@ void ClockManager::update(juce::AudioPlayHead *playHead, int samplesPerBlock,
     if (sampleRate <= 0) {
       return;
     }
-    const double samplesPerBeat = (sampleRate * 60.0) / currentBPM;
+    const double samplesPerBeat =
+        (sampleRate * 60.0) / currentBPM.load(std::memory_order_relaxed);
     const double beatsElapsed = (double)samplesPerBlock / samplesPerBeat;
     if (standaloneRunning.load()) {
       const double prev = transportPpq.load();

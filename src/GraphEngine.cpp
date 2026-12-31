@@ -48,10 +48,11 @@ void GraphEngine::removeNode(GraphNode *node) {
   for (auto &n : nodes) {
     if (n.get() == node) {
       // Before clearing our own connections, tell the targets to clear their
-      // cached inputs from us
+      // cached inputs from us and re-evaluate downstream.
       for (const auto &[outPort, connVec] : n->getConnections()) {
         for (const auto &conn : connVec) {
           conn.targetNode->clearInputSequence(conn.targetInputPort);
+          conn.targetNode->isDirty.store(true);
         }
       }
       n->clearConnections();
@@ -69,6 +70,9 @@ void GraphEngine::removeNode(GraphNode *node) {
     nodes.erase(it, nodes.end());
   }
 
+  if (onTopologyChanged) {
+    onTopologyChanged();
+  }
   recalculate();
 }
 
@@ -204,22 +208,62 @@ int GraphEngine::getNextFreeMacro() const {
   return -1;
 }
 
+GraphNode::PortType GraphEngine::resolveNodeAgnosticType(
+    GraphNode *node, std::unordered_set<GraphNode *> &visited) const {
+  if (node == nullptr || !visited.insert(node).second) {
+    return GraphNode::PortType::Agnostic;
+  }
+
+  // Check outgoing connections from any agnostic output port of this node.
+  for (const auto &[outPort, connVec] : node->getConnections()) {
+    if (node->getOutputPortType(outPort) != GraphNode::PortType::Agnostic) {
+      continue;
+    }
+    for (const auto &conn : connVec) {
+      auto tType = conn.targetNode->getInputPortType(conn.targetInputPort);
+      if (tType != GraphNode::PortType::Agnostic) {
+        return tType;
+      }
+      auto resolved = resolveNodeAgnosticType(conn.targetNode, visited);
+      if (resolved != GraphNode::PortType::Agnostic) {
+        return resolved;
+      }
+    }
+  }
+
+  // Check incoming connections into any agnostic input port of this node.
+  for (const auto &n : nodes) {
+    for (const auto &[outPort, connVec] : n->getConnections()) {
+      for (const auto &conn : connVec) {
+        if (conn.targetNode != node) {
+          continue;
+        }
+        if (node->getInputPortType(conn.targetInputPort) !=
+            GraphNode::PortType::Agnostic) {
+          continue;
+        }
+        auto sType = n->getOutputPortType(outPort);
+        if (sType != GraphNode::PortType::Agnostic) {
+          return sType;
+        }
+        auto resolved = resolveNodeAgnosticType(n.get(), visited);
+        if (resolved != GraphNode::PortType::Agnostic) {
+          return resolved;
+        }
+      }
+    }
+  }
+
+  return GraphNode::PortType::Agnostic;
+}
+
 GraphNode::PortType GraphEngine::getEffectiveOutputPortType(GraphNode *node,
                                                             int port) const {
   auto declared = node->getOutputPortType(port);
   if (declared != GraphNode::PortType::Agnostic)
     return declared;
-  // Agnostic: latch to the type of the first non-agnostic connection target
-  const auto &conns = node->getConnections();
-  auto it = conns.find(port);
-  if (it != conns.end()) {
-    for (const auto &conn : it->second) {
-      auto tType = conn.targetNode->getInputPortType(conn.targetInputPort);
-      if (tType != GraphNode::PortType::Agnostic)
-        return tType;
-    }
-  }
-  return GraphNode::PortType::Agnostic;
+  std::unordered_set<GraphNode *> visited;
+  return resolveNodeAgnosticType(node, visited);
 }
 
 GraphNode::PortType GraphEngine::getEffectiveInputPortType(GraphNode *node,
@@ -227,19 +271,8 @@ GraphNode::PortType GraphEngine::getEffectiveInputPortType(GraphNode *node,
   auto declared = node->getInputPortType(port);
   if (declared != GraphNode::PortType::Agnostic)
     return declared;
-  // Agnostic: latch to the type of the first non-agnostic connected source
-  for (const auto &n : nodes) {
-    for (const auto &[outPort, connVec] : n->getConnections()) {
-      for (const auto &conn : connVec) {
-        if (conn.targetNode == node && conn.targetInputPort == port) {
-          auto sType = n->getOutputPortType(outPort);
-          if (sType != GraphNode::PortType::Agnostic)
-            return sType;
-        }
-      }
-    }
-  }
-  return GraphNode::PortType::Agnostic;
+  std::unordered_set<GraphNode *> visited;
+  return resolveNodeAgnosticType(node, visited);
 }
 
 bool GraphEngine::checkPortTypeCompatibility(GraphNode *source, int outPort,
@@ -289,6 +322,8 @@ bool GraphEngine::addExplicitConnection(GraphNode *source, int outPort,
   }
 
   source->addConnection(outPort, target, inPort);
+  target->setInputSequence(inPort, source->getOutputSequence(outPort));
+  target->isDirty.store(true);
   if (onTopologyChanged) {
     onTopologyChanged();
   }
@@ -428,11 +463,13 @@ void GraphEngine::recalculate() {
   auto sorted = topologicalSort();
 
   for (GraphNode *node : sorted) {
-    if (!node->isDirty)
+    if (!node->isDirty.exchange(false))
       continue;
-    node->isDirty = false;
 
     if (node->bypassed) {
+      for (int p = 0; p < node->getNumOutputPorts(); ++p) {
+        node->setOutputSequence(p, {});
+      }
       if (node->getNumInputPorts() > 0 && node->getNumOutputPorts() > 0) {
         node->setOutputSequence(0, node->getInputSequence(0));
       }
@@ -445,7 +482,7 @@ void GraphEngine::recalculate() {
       const auto &outSeq = node->getOutputSequence(outPort);
       for (const auto &conn : connVec) {
         conn.targetNode->setInputSequence(conn.targetInputPort, outSeq);
-        conn.targetNode->isDirty = true;
+        conn.targetNode->isDirty.store(true);
       }
     }
   }
@@ -492,28 +529,40 @@ void GraphEngine::loadState(juce::XmlElement *xmlRoot,
 
   nodes.clear();
 
-  // Load Nodes
+  // Load Nodes (regenerate empty/duplicate UUIDs; map unique raw UUID strings
+  // so legacy patches with a single all-zero UUID like Init.euclidya keep their
+  // connections intact).
+  std::unordered_map<juce::String, GraphNode *> uuidMap;
+  std::unordered_set<juce::String> assignedUuids;
   auto *nodesXml = xmlRoot->getChildByName("Nodes");
   if (nodesXml != nullptr) {
     for (auto *nodeXml : nodesXml->getChildIterator()) {
       std::string type = nodeXml->getStringAttribute("type").toStdString();
       auto node = NodeFactory::createNode(type, midiCtx, clockCtx);
       if (node) {
-        node->nodeId = juce::Uuid(nodeXml->getStringAttribute("uuid"));
+        const juce::String rawUuid = nodeXml->getStringAttribute("uuid");
+        juce::Uuid parsedUuid(rawUuid);
+        const bool rawUnique =
+            rawUuid.isNotEmpty() && uuidMap.count(rawUuid) == 0;
+        if (parsedUuid.isNull() ||
+            assignedUuids.count(parsedUuid.toString()) > 0) {
+          parsedUuid = juce::Uuid();
+        }
+        node->nodeId = parsedUuid;
+        assignedUuids.insert(node->nodeId.toString());
         node->loadBaseState(nodeXml);
         node->loadNodeState(nodeXml);
+        if (rawUnique) {
+          uuidMap[rawUuid] = node.get();
+        }
+        uuidMap[node->nodeId.toString()] = node.get();
         nodes.push_back(node);
       }
     }
   }
 
-  // Build UUID → node map for O(1) connection lookup.
-  std::unordered_map<juce::String, GraphNode *> uuidMap;
-  for (const auto &node : nodes) {
-    uuidMap[node->nodeId.toString()] = node.get();
-  }
-
-  // Load Connections
+  // Load Connections with structural validation (bounds, self-loop, cycle,
+  // single source per input port).
   auto *connectionsXml = xmlRoot->getChildByName("Connections");
   if (connectionsXml != nullptr) {
     for (auto *connXml : connectionsXml->getChildIterator()) {
@@ -524,9 +573,21 @@ void GraphEngine::loadState(juce::XmlElement *xmlRoot,
 
       auto srcIt = uuidMap.find(sourceUuidStr);
       auto dstIt = uuidMap.find(targetUuidStr);
-      if (srcIt != uuidMap.end() && dstIt != uuidMap.end()) {
-        srcIt->second->addConnection(sourcePort, dstIt->second, targetPort);
+      if (srcIt == uuidMap.end() || dstIt == uuidMap.end()) {
+        continue;
       }
+      GraphNode *src = srcIt->second;
+      GraphNode *dst = dstIt->second;
+      if (src == dst || sourcePort < 0 ||
+          sourcePort >= src->getNumOutputPorts() || targetPort < 0 ||
+          targetPort >= dst->getNumInputPorts() ||
+          wouldCreateCycle(src, dst)) {
+        continue;
+      }
+      for (auto &n : nodes) {
+        n->removeConnectionTo(dst, targetPort);
+      }
+      src->addConnection(sourcePort, dst, targetPort);
     }
   }
 

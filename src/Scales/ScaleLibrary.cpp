@@ -75,6 +75,7 @@ std::vector<Scale> ScaleLibrary::loadFactoryScales() {
 
 ScaleLibrary::ScaleLibrary() {
   factoryScales = loadFactoryScales();
+  scanUserScales("");
 }
 
 juce::File ScaleLibrary::getUserScaleDirectory(const juce::String &tuningName) {
@@ -101,6 +102,7 @@ void ScaleLibrary::scanUserScales(const juce::String &tuningName) {
     auto json = it->getFile().loadFileAsString();
     auto scale = parseScaleJSON(json);
     if (scale.name.isNotEmpty() && !scale.stepMask.empty()) {
+      scale.tuningName = tuningName;
       userScales.push_back(std::move(scale));
     }
   }
@@ -109,14 +111,19 @@ void ScaleLibrary::scanUserScales(const juce::String &tuningName) {
 std::vector<juce::String> ScaleLibrary::getScaleNames(
     const juce::String &tuningName) const {
   std::vector<juce::String> names;
+  auto addUnique = [&names](const juce::String &n) {
+    if (std::find(names.begin(), names.end(), n) == names.end()) {
+      names.push_back(n);
+    }
+  };
   for (const auto &s : factoryScales) {
     if (s.tuningName == tuningName) {
-      names.push_back(s.name);
+      addUnique(s.name);
     }
   }
   for (const auto &s : userScales) {
     if (s.tuningName == tuningName) {
-      names.push_back(s.name);
+      addUnique(s.name);
     }
   }
   return names;
@@ -151,7 +158,11 @@ void ScaleLibrary::saveUserScale(const Scale &scale) {
   obj->setProperty("stepMask", maskArr);
 
   auto json = juce::JSON::toString(juce::var(obj.get()), true);
-  auto file = dir.getChildFile(scale.name + ".json");
+  juce::String safeName = juce::File::createLegalFileName(scale.name).trim();
+  if (safeName.isEmpty()) {
+    return;
+  }
+  auto file = dir.getChildFile(safeName + ".json");
   file.replaceWithText(json);
 
   // Update in-memory list (replace if name already exists)

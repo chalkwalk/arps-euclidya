@@ -40,7 +40,7 @@ void SequenceNode::saveNodeState(juce::XmlElement *xml) {
 
 void SequenceNode::loadNodeState(juce::XmlElement *xml) {
   if (xml) {
-    seqLength = xml->getIntAttribute("seqLength", 8);
+    seqLength = std::clamp(xml->getIntAttribute("seqLength", 8), 1, 16);
     if (xml->hasAttribute("macroSeqLength")) {
       int m = xml->getIntAttribute("macroSeqLength", -1);
       if (m != -1)
@@ -82,7 +82,10 @@ void SequenceNode::loadNodeState(juce::XmlElement *xml) {
         for (int r = 0; r < 8; ++r) {
           int noteNum = baseNote + (7 - r);
           for (int c = 0; c < 16; ++c) {
-            grid[noteNum][c] = (gridStr[idx++] == '1');
+            const bool active = (gridStr[idx++] == '1');
+            if (noteNum >= 0 && noteNum < 128) {
+              grid[noteNum][c] = active;
+            }
           }
         }
       }

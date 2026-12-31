@@ -10,6 +10,8 @@ class ModulatorStepEditor : public juce::Component, public juce::Timer {
     setSize(200, 80);
   }
 
+  ~ModulatorStepEditor() override { stopTimer(); }
+
   void paint(juce::Graphics &g) override {
     auto b = getLocalBounds();
 
@@ -23,14 +25,21 @@ class ModulatorStepEditor : public juce::Component, public juce::Timer {
       return;
     }
 
-    int len = std::max(1, (int)modNode.customValues.size());
+    std::vector<float> vals;
+    {
+      const juce::SpinLock::ScopedLockType sl(modNode.customValuesLock);
+      vals = modNode.customValues;
+    }
+    if (vals.empty() || b.getWidth() <= 0 || b.getHeight() <= 0) {
+      return;
+    }
+
+    int len = (int)vals.size();
     float cellW = (float)b.getWidth() / (float)len;
     float bh = (float)b.getHeight();
 
     for (int i = 0; i < len; ++i) {
-      float v = (i < (int)modNode.customValues.size())
-                    ? std::clamp(modNode.customValues[(size_t)i], 0.0f, 1.0f)
-                    : 0.5f;
+      float v = std::clamp(vals[(size_t)i], 0.0f, 1.0f);
       float barH = v * bh;
       auto barRect =
           juce::Rectangle<float>(b.getX() + (float)i * cellW,
@@ -57,7 +66,17 @@ class ModulatorStepEditor : public juce::Component, public juce::Timer {
       return;
 
     auto b = getLocalBounds();
-    int len = std::max(1, (int)modNode.customValues.size());
+    if (b.getWidth() <= 0 || b.getHeight() <= 0)
+      return;
+
+    int len = 0;
+    {
+      const juce::SpinLock::ScopedLockType sl(modNode.customValuesLock);
+      len = (int)modNode.customValues.size();
+    }
+    if (len <= 0)
+      return;
+
     float cellW = (float)b.getWidth() / (float)len;
     int col = (int)((float)(e.x - b.getX()) / cellW);
 
@@ -67,17 +86,20 @@ class ModulatorStepEditor : public juce::Component, public juce::Timer {
     float v = 1.0f - std::clamp((float)(e.y - b.getY()) / (float)b.getHeight(),
                                 0.0f, 1.0f);
 
-    auto *canvas = findParentComponentOfClass<GraphCanvas>();
-    if (canvas != nullptr) {
-      canvas->performMutation([this, col, v]() {
+    auto applyVal = [this, col, v]() {
+      const juce::SpinLock::ScopedLockType sl(modNode.customValuesLock);
+      if (col >= 0 && col < (int)modNode.customValues.size()) {
         modNode.customValues[(size_t)col] = v;
-        if (modNode.onNodeDirtied)
-          modNode.onNodeDirtied();
-      });
-    } else {
-      modNode.customValues[(size_t)col] = v;
+      }
       if (modNode.onNodeDirtied)
         modNode.onNodeDirtied();
+    };
+
+    auto *canvas = findParentComponentOfClass<GraphCanvas>();
+    if (canvas != nullptr) {
+      canvas->performMutation(applyVal);
+    } else {
+      applyVal();
     }
     repaint();
   }

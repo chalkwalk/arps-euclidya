@@ -30,19 +30,19 @@ void QuantizerNode::refreshStepMask() {
       ScaleLibrary::getInstance().findScale(selectedScaleName, tuningName);
 
   int steps = (activeTuning != nullptr && activeTuning->stepsPerOctave > 0)
-                  ? activeTuning->stepsPerOctave
+                  ? std::clamp(activeTuning->stepsPerOctave, 1, 64)
                   : 12;
-  uint32_t bits = 0;
+  uint64_t bits = 0;
   if (scale != nullptr && !scale->stepMask.empty()) {
-    steps = static_cast<int>(scale->stepMask.size());
-    for (int i = 0; i < steps && i < 32; ++i) {
+    steps = std::clamp(static_cast<int>(scale->stepMask.size()), 1, 64);
+    for (int i = 0; i < steps; ++i) {
       if (scale->stepMask[(size_t)i]) {
-        bits |= (1u << i);
+        bits |= (1ULL << static_cast<unsigned>(i));
       }
     }
   } else {
     // Fallback: all steps active (chromatic for this tuning)
-    bits = (steps >= 32) ? ~0u : ((1u << steps) - 1u);
+    bits = (steps >= 64) ? ~0ULL : ((1ULL << static_cast<unsigned>(steps)) - 1ULL);
   }
   stepsPerOctave.store(steps);
   stepMaskBits.store(bits);
@@ -50,37 +50,59 @@ void QuantizerNode::refreshStepMask() {
 
 void QuantizerNode::parameterChanged() {
   GraphNode::parameterChanged();
+  // Only reload the scale from the library if the user actually changed the
+  // scale combo box — otherwise toggling Root/Snap/Rests would wipe out a
+  // Custom mask edited in ScaleEditorComponent.
+  if (scaleIndex == lastScaleIndex) {
+    return;
+  }
+  lastScaleIndex = scaleIndex;
   juce::String tuningName = (activeTuning != nullptr) ? activeTuning->name : "";
   auto names = ScaleLibrary::getInstance().getScaleNames(tuningName);
   if (scaleIndex >= 0 && scaleIndex < static_cast<int>(names.size())) {
     selectedScaleName = names[(size_t)scaleIndex];
+    hasInlineCustomMask = false;
+    refreshStepMask();
   }
-  refreshStepMask();
 }
 
 void QuantizerNode::setActiveTuning(const TuningTable *t) {
   activeTuning = t;
-  // When tuning changes, update stepsPerOctave and try to keep selected scale.
-  // If no scale exists for the new tuning, fall back to first available.
   juce::String tuningName = (t != nullptr) ? t->name : "";
+  ScaleLibrary::getInstance().scanUserScales(tuningName);
+
+  const int newSteps = (t != nullptr && t->stepsPerOctave > 0)
+                           ? std::clamp(t->stepsPerOctave, 1, 64)
+                           : 12;
+
+  // Preserve an inline/edited custom scale if its step count matches this tuning.
+  if ((selectedScaleName == "Custom" || hasInlineCustomMask) &&
+      stepsPerOctave.load() == newSteps) {
+    return;
+  }
+
+  hasInlineCustomMask = false;
   auto names = ScaleLibrary::getInstance().getScaleNames(tuningName);
   if (!names.empty()) {
     bool found = false;
     for (int i = 0; i < static_cast<int>(names.size()); ++i) {
       if (names[(size_t)i] == selectedScaleName) {
         scaleIndex = i;
+        lastScaleIndex = i;
         found = true;
         break;
       }
     }
     if (!found) {
       scaleIndex = 0;
+      lastScaleIndex = 0;
       selectedScaleName = names[0];
     }
   } else {
     // No scales defined for this tuning — clear the name so the UI doesn't
     // show a stale 12-TET label. The step grid will be all-steps-on.
     scaleIndex = 0;
+    lastScaleIndex = 0;
     selectedScaleName = "";
   }
   refreshStepMask();
@@ -93,15 +115,23 @@ NodeLayout QuantizerNode::getLayout() const {
   juce::String tuningName = (activeTuning != nullptr) ? activeTuning->name : "";
   auto scaleNames = ScaleLibrary::getInstance().getScaleNames(tuningName);
 
-  // Sync scaleIndex to match selectedScaleName each time the layout is rebuilt.
-  int idx = 0;
+  // Sync scaleIndex to match selectedScaleName; keep "Custom" as a valid
+  // entry so it isn't silently overwritten by names[0].
+  int idx = -1;
   for (int i = 0; i < static_cast<int>(scaleNames.size()); ++i) {
     if (scaleNames[(size_t)i] == selectedScaleName) {
       idx = i;
       break;
     }
   }
+  if (idx < 0 && selectedScaleName == "Custom") {
+    scaleNames.push_back("Custom");
+    idx = static_cast<int>(scaleNames.size()) - 1;
+  } else if (idx < 0) {
+    idx = 0;
+  }
   scaleIndex = idx;
+  lastScaleIndex = idx;
 
   for (auto &el : layout.elements) {
     if (el.label == "scaleName") {
@@ -142,11 +172,11 @@ void QuantizerNode::saveNodeState(juce::XmlElement *xml) {
 
   // Inline step mask for portability (patches shared without user-scale file)
   juce::String maskStr;
-  uint32_t bits = stepMaskBits.load();
-  int steps = stepsPerOctave.load();
+  uint64_t bits = stepMaskBits.load();
+  int steps = std::clamp(stepsPerOctave.load(), 1, 64);
   for (int i = 0; i < steps; ++i) {
     if (i > 0) { maskStr += ","; }
-    maskStr += juce::String((bits >> i) & 1u);
+    maskStr += juce::String((bits >> static_cast<unsigned>(i)) & 1ULL);
   }
   xml->setAttribute("stepMask", maskStr);
   saveMacroBindings(xml);
@@ -158,8 +188,8 @@ void QuantizerNode::loadNodeState(juce::XmlElement *xml) {
   }
 
   rootNote = xml->getIntAttribute("rootNote", 0);
-  mode = xml->getIntAttribute("mode", 0);
-  restOnDrop = xml->getIntAttribute("restOnDrop", 1);
+  mode = std::clamp(xml->getIntAttribute("mode", 0), 0, 1);
+  restOnDrop = std::clamp(xml->getIntAttribute("restOnDrop", 1), 0, 1);
 
   if (xml->hasAttribute("selectedScaleName")) {
     selectedScaleName = xml->getStringAttribute("selectedScaleName", "Ionian");
@@ -173,10 +203,12 @@ void QuantizerNode::loadNodeState(juce::XmlElement *xml) {
     }
   }
 
-  // Try library lookup first; fall back to inline mask if name not found.
+  // Try library lookup first; fall back to inline mask if Custom or not found.
   juce::String tuningName = (activeTuning != nullptr) ? activeTuning->name : "";
   const Scale *scale =
-      ScaleLibrary::getInstance().findScale(selectedScaleName, tuningName);
+      (selectedScaleName == "Custom")
+          ? nullptr
+          : ScaleLibrary::getInstance().findScale(selectedScaleName, tuningName);
 
   if (scale == nullptr && xml->hasAttribute("stepMask")) {
     // Reconstruct from inline mask
@@ -186,18 +218,16 @@ void QuantizerNode::loadNodeState(juce::XmlElement *xml) {
     for (const auto &t : tokens) {
       mask.push_back(t.trim() == "1");
     }
-    Scale fallback;
-    fallback.name = selectedScaleName;
-    fallback.tuningName = tuningName;
-    fallback.stepMask = mask;
-    int steps = static_cast<int>(mask.size());
-    uint32_t bits = 0;
-    for (int i = 0; i < steps && i < 32; ++i) {
-      if (mask[(size_t)i]) { bits |= (1u << i); }
+    int steps = std::clamp(static_cast<int>(mask.size()), 1, 64);
+    uint64_t bits = 0;
+    for (int i = 0; i < steps; ++i) {
+      if (mask[(size_t)i]) { bits |= (1ULL << static_cast<unsigned>(i)); }
     }
-    stepsPerOctave.store(steps > 0 ? steps : 12);
+    stepsPerOctave.store(!mask.empty() ? steps : 12);
     stepMaskBits.store(bits);
+    hasInlineCustomMask = true;
   } else {
+    hasInlineCustomMask = false;
     refreshStepMask();
   }
 
@@ -207,15 +237,15 @@ void QuantizerNode::loadNodeState(juce::XmlElement *xml) {
 void QuantizerNode::process() {
   const int effectiveMode = resolveMacroInt(macroMode, mode, 0, 1);
   const int effectiveRestOnDrop = resolveMacroInt(macroRestOnDrop, restOnDrop, 0, 1);
-  const int steps = stepsPerOctave.load();
-  const int effectiveRootNote = resolveMacroInt(macroRootNote, rootNote, 0,
-                                                steps > 0 ? steps - 1 : 11);
+  const int steps = std::clamp(stepsPerOctave.load(), 1, 64);
+  const int effectiveRootNote =
+      resolveMacroInt(macroRootNote, rootNote, 0, steps - 1);
 
   auto it = inputSequences.find(0);
   if (it == inputSequences.end() || it->second.empty()) {
     outputSequences[0] = NoteSequence();
   } else {
-    const uint32_t mask = stepMaskBits.load();
+    const uint64_t mask = stepMaskBits.load();
     NoteSequence outSeq;
 
     for (const auto &step : it->second) {
@@ -238,7 +268,7 @@ void QuantizerNode::process() {
           pitchClass += steps;
         }
 
-        const bool inScale = (mask >> pitchClass) & 1u;
+        const bool inScale = ((mask >> static_cast<unsigned>(pitchClass)) & 1ULL) != 0ULL;
 
         if (effectiveMode == 0) {  // Filter
           if (inScale) {
@@ -248,18 +278,20 @@ void QuantizerNode::process() {
           if (inScale) {
             processedStep.push_back(quantizedNote);
           } else {
-            int minDiff = 100;
+            bool found = false;
+            int minDiff = steps + 1;
             int bestAdjustment = 0;
 
             for (int s = 0; s < steps; ++s) {
-              if (!((mask >> s) & 1u)) {
+              if (!(((mask >> static_cast<unsigned>(s)) & 1ULL) != 0ULL)) {
                 continue;
               }
               int diff = s - pitchClass;
               if (diff > steps / 2) { diff -= steps; }
               if (diff < -(steps / 2)) { diff += steps; }
 
-              if (std::abs(diff) < std::abs(minDiff)) {
+              if (!found || std::abs(diff) < std::abs(minDiff)) {
+                found = true;
                 minDiff = diff;
                 bestAdjustment = diff;
               } else if (std::abs(diff) == std::abs(minDiff) && diff > 0) {
@@ -267,10 +299,12 @@ void QuantizerNode::process() {
               }
             }
 
-            quantizedNote.noteNumber += bestAdjustment;
-            if (quantizedNote.noteNumber >= 0 &&
-                quantizedNote.noteNumber <= 127) {
-              processedStep.push_back(quantizedNote);
+            if (found) {
+              quantizedNote.noteNumber += bestAdjustment;
+              if (quantizedNote.noteNumber >= 0 &&
+                  quantizedNote.noteNumber <= 127) {
+                processedStep.push_back(quantizedNote);
+              }
             }
           }
         }
@@ -294,7 +328,7 @@ void QuantizerNode::process() {
             });
         processedStep.erase(last, processedStep.end());
         outSeq.push_back(processedStep);
-      } else if (effectiveMode == 0 && effectiveRestOnDrop == 1) {
+      } else if (effectiveRestOnDrop == 1) {
         outSeq.emplace_back();
       }
     }

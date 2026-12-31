@@ -33,9 +33,9 @@ class QuantizerNode : public GraphNode {
   int mode = 0;
   int restOnDrop = 1;
 
-  // Thread-safe step mask: bit i = 1 means step i is in the scale.
+  // Thread-safe step mask: bit i = 1 means step i is in the scale (up to 64-EDO).
   // Updated on the message thread; read atomically on the audio thread.
-  std::atomic<uint32_t> stepMaskBits{0b101101010101};  // Ionian
+  std::atomic<uint64_t> stepMaskBits{0b101101010101ULL};  // Ionian
   std::atomic<int> stepsPerOctave{12};
 
   MacroParam macroRootNote{"Root Note", {}};
@@ -44,7 +44,9 @@ class QuantizerNode : public GraphNode {
 
  private:
   const TuningTable *activeTuning = nullptr;
-  mutable int scaleIndex = 0;  // combo-box binding (updated in getLayout)
+  mutable int scaleIndex = 0;      // combo-box binding (updated in getLayout)
+  mutable int lastScaleIndex = -1; // detects genuine user combo changes
+  bool hasInlineCustomMask = false;
 
   void refreshStepMask();
 };

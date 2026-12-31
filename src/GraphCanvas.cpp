@@ -60,20 +60,49 @@ void GraphCanvas::redo() {
 }
 
 void GraphCanvas::rebuild() {
+  // Cancel any in-progress drag gestures before destroying NodeBlocks.
+  isDraggingCable = false;
+  cableDragSourceBlock = nullptr;
+  cableDragSourcePort = -1;
+  isGroupDragging_ = false;
+  groupDragNodes.clear();
+  groupDragAnchor = nullptr;
+  proximityTargetNode = nullptr;
+  proximityZone = ProximityZone::None;
+  proximityCableID = CableID();
+
   nodeBlocks.clear();
 
   const juce::ScopedLock sl(graphLock);
   const auto &nodes = graphEngine.getNodes();
 
+  // Prune any dangling GraphNode* pointers from selectedNodes.
+  {
+    std::unordered_set<GraphNode *> liveNodes;
+    liveNodes.reserve(nodes.size());
+    for (const auto &n : nodes) {
+      liveNodes.insert(n.get());
+    }
+    for (auto it = selectedNodes.begin(); it != selectedNodes.end();) {
+      if (liveNodes.count(*it) == 0) {
+        it = selectedNodes.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   for (const auto &node : nodes) {
     auto *block = new NodeBlock(node, apvts, *this);
     block->setSelectedMacroPtr(selectedMacroPtr);
     block->onDelete = [this, nodePtr = node.get()]() {
-      const juce::ScopedLock sl2(graphLock);
-      if (performMutation) {
-        performMutation([this, nodePtr]() { graphEngine.removeNode(nodePtr); });
-      } else {
-        graphEngine.removeNode(nodePtr);
+      {
+        const juce::ScopedLock sl2(graphLock);
+        if (performMutation) {
+          performMutation([this, nodePtr]() { graphEngine.removeNode(nodePtr); });
+        } else {
+          graphEngine.removeNode(nodePtr);
+        }
       }
       rebuild();
       if (onGraphChanged) {
@@ -450,28 +479,31 @@ void GraphCanvas::mouseDown(const juce::MouseEvent &e) {
     float my = (float)e.getPosition().y;
     getCameraTransform().inverted().transformPoint(mx, my);
     auto localPos = juce::Point<float>(mx, my);
-    const juce::ScopedLock sl(graphLock);
-    for (const auto &cable : cableRenderer.getCables()) {
-      juce::Point<float> nearest;
-      cable.path.getNearestPoint(localPos, nearest);
-      if (nearest.getDistanceFrom(localPos) < 12.0f) {
-        if (performMutation) {
-          performMutation([this, &cable]() {
-            graphEngine.removeConnection(cable.sourceNode, cable.sourcePort,
-                                         cable.targetNode, cable.targetPort);
-          });
-        } else {
-          graphEngine.removeConnection(cable.sourceNode, cable.sourcePort,
-                                       cable.targetNode, cable.targetPort);
+    {
+      const juce::ScopedLock sl(graphLock);
+      for (const auto &cable : cableRenderer.getCables()) {
+        juce::Point<float> nearest;
+        cable.path.getNearestPoint(localPos, nearest);
+        if (nearest.getDistanceFrom(localPos) < 12.0f) {
+          auto srcNode = cable.sourceNode;
+          auto srcPort = cable.sourcePort;
+          auto dstNode = cable.targetNode;
+          auto dstPort = cable.targetPort;
+          if (performMutation) {
+            performMutation([this, srcNode, srcPort, dstNode, dstPort]() {
+              graphEngine.removeConnection(srcNode, srcPort, dstNode, dstPort);
+            });
+          } else {
+            graphEngine.removeConnection(srcNode, srcPort, dstNode, dstPort);
+          }
+          cableRenderer.refresh(selectedNodes);
+          repaint();
+          return;
         }
-        cableRenderer.refresh(selectedNodes);
-        repaint();
-        return;
       }
     }
 
-    // If we reach here, no cable was hit by the right-click — show insertion
-    // menu
+    // No cable hit — release graphLock before showing popup menu.
     juce::PopupMenu m;
     auto types = NodeFactory::getAvailableNodeTypes();
     int i = 1;
@@ -479,13 +511,18 @@ void GraphCanvas::mouseDown(const juce::MouseEvent &e) {
       m.addItem(i++, type);
     }
 
-    m.showMenuAsync(juce::PopupMenu::Options(), [this, types, e](int result) {
-      if (result > 0 && result <= (int)types.size()) {
-        if (onNodeDropped) {
-          onNodeDropped(types[(size_t)result - 1], e.getPosition());
-        }
-      }
-    });
+    juce::Component::SafePointer<GraphCanvas> safeThis(this);
+    const auto dropPos = e.getPosition();
+    m.showMenuAsync(juce::PopupMenu::Options(),
+                    [safeThis, types, dropPos](int result) {
+                      if (safeThis == nullptr) return;
+                      if (result > 0 && result <= (int)types.size()) {
+                        if (safeThis->onNodeDropped) {
+                          safeThis->onNodeDropped(types[(size_t)result - 1],
+                                                  dropPos);
+                        }
+                      }
+                    });
     return;
   }
 
@@ -861,30 +898,30 @@ void GraphCanvas::resized() { updateScrollBars(); }
 
 bool GraphCanvas::keyPressed(const juce::KeyPress &key,
                              juce::Component *originatingComponent) {
-  juce::ignoreUnused(originatingComponent);
+  // Never intercept keystrokes while typing inside a TextEditor (e.g. TextNoteNode).
+  if (dynamic_cast<juce::TextEditor *>(originatingComponent) != nullptr) {
+    return false;
+  }
 
   if (key.isKeyCode(juce::KeyPress::deleteKey) ||
       key.isKeyCode(juce::KeyPress::backspaceKey)) {
-    // If the focused component is a TextEditor, let it handle the key
-    if (dynamic_cast<juce::TextEditor *>(originatingComponent) != nullptr) {
-      return false;
-    }
-
     if (!selectedNodes.empty()) {
       // Capture a copy so the lambda can use it safely
       std::vector<GraphNode *> toRemove(selectedNodes.begin(),
                                         selectedNodes.end());
       selectedNodes.clear();
-      const juce::ScopedLock sl(graphLock);
-      if (performMutation) {
-        performMutation([this, toRemove]() {
+      {
+        const juce::ScopedLock sl(graphLock);
+        if (performMutation) {
+          performMutation([this, toRemove]() {
+            for (auto *n : toRemove) {
+              graphEngine.removeNode(n);
+            }
+          });
+        } else {
           for (auto *n : toRemove) {
             graphEngine.removeNode(n);
           }
-        });
-      } else {
-        for (auto *n : toRemove) {
-          graphEngine.removeNode(n);
         }
       }
       rebuild();
@@ -901,9 +938,12 @@ bool GraphCanvas::keyPressed(const juce::KeyPress &key,
       onCancelMidiLearn();
     }
 
-    // Cancel cable dragging
+    // Cancel cable dragging (do NOT complete the connection on Escape).
     if (isDraggingCable) {
-      endCableDrag(cableDragEnd);  // This cleans up state
+      isDraggingCable = false;
+      cableDragSourceBlock = nullptr;
+      cableDragSourcePort = -1;
+      repaint();
       return true;
     }
 

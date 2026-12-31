@@ -19,7 +19,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
   void timerCallback() override { repaint(); }
 
   void paint(juce::Graphics &g) override {
-    auto &lanes = midiOutNode.ccLanes;
+    const auto lanes = midiOutNode.getCCLanesSnapshot();
     auto b = getLocalBounds();
 
     g.setColour(juce::Colour(0xff111111));
@@ -163,7 +163,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
   }
 
   void mouseDown(const juce::MouseEvent &e) override {
-    auto &lanes = midiOutNode.ccLanes;
+    const auto lanes = midiOutNode.getCCLanesSnapshot();
     const int rowH = 18;
     const int padX = 4;
     const int colCC = 28;
@@ -175,7 +175,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
     int row = (e.y / rowH) - 1;
     if (row < 0 || row >= (int)lanes.size()) return;
 
-    auto &lane = lanes[(size_t)row];
+    const auto &lane = lanes[(size_t)row];
     int y = (row + 1) * rowH;
     int rx = padX + colCC + colName;
 
@@ -184,7 +184,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
       auto ab = juce::Rectangle<int>(rx, y + 3, colAnchor - 4, rowH - 6);
       if (ab.contains(e.x, e.y)) {
         float v = (float)(e.x - ab.getX()) / (float)ab.getWidth();
-        lane.anchorValue = std::clamp(v, 0.0f, 1.0f);
+        midiOutNode.setCCLaneAnchor(lane.ccNumber, v);
         repaint();
         return;
       }
@@ -195,7 +195,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
     {
       auto tb = juce::Rectangle<int>(rx + 2, y + 3, colHold - 6, rowH - 6);
       if (tb.contains(e.x, e.y)) {
-        lane.holdOnRest = !lane.holdOnRest;
+        midiOutNode.setCCLaneHoldOnRest(lane.ccNumber, !lane.holdOnRest);
         repaint();
         return;
       }
@@ -207,7 +207,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
       auto sb = juce::Rectangle<int>(rx, y + 3, colSlew - 4, rowH - 6);
       if (sb.contains(e.x, e.y)) {
         float v = (float)(e.x - sb.getX()) / (float)sb.getWidth();
-        lane.slewAmount = std::clamp(v, 0.0f, 1.0f);
+        midiOutNode.setCCLaneSlew(lane.ccNumber, v);
         repaint();
         return;
       }
@@ -215,7 +215,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
   }
 
   void mouseDrag(const juce::MouseEvent &e) override {
-    auto &lanes = midiOutNode.ccLanes;
+    const auto lanes = midiOutNode.getCCLanesSnapshot();
     const int rowH = 18;
     const int padX = 4;
     const int colCC = 28;
@@ -224,10 +224,10 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
     const int colHold = 40;
     const int colSlew = 40;
 
-    int row = (e.y / rowH) - 1;
+    int row = (e.getMouseDownY() / rowH) - 1;
     if (row < 0 || row >= (int)lanes.size()) return;
 
-    auto &lane = lanes[(size_t)row];
+    const auto &lane = lanes[(size_t)row];
     int y = (row + 1) * rowH;
     int rx = padX + colCC + colName;
 
@@ -236,7 +236,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
       auto ab = juce::Rectangle<int>(rx, y + 3, colAnchor - 4, rowH - 6);
       if (ab.contains(e.getMouseDownX(), e.getMouseDownY())) {
         float v = (float)(e.x - ab.getX()) / (float)ab.getWidth();
-        lane.anchorValue = std::clamp(v, 0.0f, 1.0f);
+        midiOutNode.setCCLaneAnchor(lane.ccNumber, v);
         repaint();
         return;
       }
@@ -248,7 +248,7 @@ class CCRegistryPanel : public juce::Component, private juce::Timer {
       auto sb = juce::Rectangle<int>(rx, y + 3, colSlew - 4, rowH - 6);
       if (sb.contains(e.getMouseDownX(), e.getMouseDownY())) {
         float v = (float)(e.x - sb.getX()) / (float)sb.getWidth();
-        lane.slewAmount = std::clamp(v, 0.0f, 1.0f);
+        midiOutNode.setCCLaneSlew(lane.ccNumber, v);
         repaint();
         return;
       }
@@ -296,6 +296,9 @@ class TempoScaleReadout : public juce::Component, private juce::Timer {
 
   void timerCallback() override {
     float rawBpm = (float)clockManager.getBPM();
+    if (rawBpm < 1.0f || !std::isfinite(rawBpm)) {
+      rawBpm = 120.0f;
+    }
     bpmHistory.push_back(rawBpm);
 
     // Window: at least 1 second (15 ticks at 15 Hz) or 1 beat, whichever is

@@ -227,6 +227,18 @@ PatchBrowserPanel::PatchBrowserPanel(ArpsEuclidyaProcessor &p,
 
   repopulateCategories();
   updateList();
+  refreshPatchName();
+}
+
+PatchBrowserPanel::~PatchBrowserPanel() {
+  if (saveDialog != nullptr) {
+    saveDialog->exitModalState(0);
+    delete saveDialog.getComponent();
+  }
+  if (settingsDialog != nullptr) {
+    settingsDialog->exitModalState(0);
+    delete settingsDialog.getComponent();
+  }
 }
 
 void PatchBrowserPanel::paint(juce::Graphics &g) {
@@ -430,35 +442,49 @@ void PatchBrowserPanel::refreshPatchName() {
 }
 
 void PatchBrowserPanel::savePatch() {
+  if (saveDialog != nullptr) {
+    saveDialog->toFront(true);
+    return;
+  }
+
   auto categories = library.getCategories(PatchLibrary::Bank::User);
+  juce::Component::SafePointer<PatchBrowserPanel> safeThis(this);
 
   auto *dialog = new PatchSaveDialog(
       processor.currentPatchMetadata, categories,
-      [this](ArpsEuclidyaProcessor::PatchMetadata meta, const juce::String &category) {
+      [safeThis](ArpsEuclidyaProcessor::PatchMetadata meta,
+                 const juce::String &category) {
+        if (safeThis == nullptr) return;
+
         juce::String safeName =
             meta.name.replaceCharacters("/\\:*?\"<>|", "_________").trim();
         if (safeName.isEmpty()) {
           safeName = "Patch";
         }
+        juce::String safeCat =
+            category.replaceCharacters("/\\:*?\"<>|", "_________").trim();
+        if (safeCat == "." || safeCat == "..") {
+          safeCat.clear();
+        }
 
         juce::File dir = PatchLibrary::getUserPatchDirectory();
-        if (category.isNotEmpty()) {
-          dir = dir.getChildFile(category);
+        if (safeCat.isNotEmpty()) {
+          dir = dir.getChildFile(safeCat);
         }
         dir.createDirectory();
 
         juce::File file = dir.getChildFile(safeName + ".euclidya");
 
         // Preserve the original creation timestamp on re-saves
-        meta.created = processor.currentPatchMetadata.created;
-        meta.category = category;
-        processor.currentPatchMetadata = meta;
+        meta.created = safeThis->processor.currentPatchMetadata.created;
+        meta.category = safeCat;
+        safeThis->processor.currentPatchMetadata = meta;
 
-        if (processor.savePatch(file)) {
-          currentPatchButton.setButtonText(meta.name);
-          library.scan();
-          repopulateCategories();
-          updateList();
+        if (safeThis->processor.savePatch(file)) {
+          safeThis->currentPatchButton.setButtonText(meta.name);
+          safeThis->library.scan();
+          safeThis->repopulateCategories();
+          safeThis->updateList();
         }
       });
 
@@ -469,7 +495,10 @@ void PatchBrowserPanel::savePatch() {
   opts.escapeKeyTriggersCloseButton = true;
   opts.useNativeTitleBar = true;
   opts.resizable = false;
-  opts.launchAsync();
+  saveDialog = opts.launchAsync();
+  if (saveDialog != nullptr) {
+    saveDialog->setLookAndFeel(&getLookAndFeel());
+  }
 }
 
 void PatchBrowserPanel::showMenu() {
@@ -481,33 +510,39 @@ void PatchBrowserPanel::showMenu() {
   menu.addSeparator();
   menu.addItem(10, "Settings...");
 
+  juce::Component::SafePointer<PatchBrowserPanel> safeThis(this);
   menu.showMenuAsync(
       juce::PopupMenu::Options().withTargetComponent(menuButton),
-      [this](int result) {
+      [safeThis](int result) {
+        if (safeThis == nullptr) return;
         if (result == 1) {
-          fileChooser = std::make_unique<juce::FileChooser>(
+          safeThis->fileChooser = std::make_unique<juce::FileChooser>(
               "Import Patch",
               juce::File::getSpecialLocation(
                   juce::File::userDocumentsDirectory),
               "*.euclidya");
-          fileChooser->launchAsync(
+          safeThis->fileChooser->launchAsync(
               juce::FileBrowserComponent::openMode |
                   juce::FileBrowserComponent::canSelectFiles,
-              [this](const juce::FileChooser &fc) {
+              [safeThis](const juce::FileChooser &fc) {
+                if (safeThis == nullptr) return;
                 if (fc.getResult() != juce::File()) {
-                  processor.loadPatch(fc.getResult());
-                  currentPatchButton.setButtonText(
-                      fc.getResult().getFileNameWithoutExtension());
+                  safeThis->processor.loadPatch(fc.getResult());
+                  safeThis->refreshPatchName();
                 }
               });
         } else if (result == 2) {
-          library.scan();
-          repopulateCategories();
-          updateList();
+          safeThis->library.scan();
+          safeThis->repopulateCategories();
+          safeThis->updateList();
         } else if (result == 3) {
-          library.getFactoryPatchDirectory().revealToUser();
+          PatchLibrary::getUserPatchDirectory().revealToUser();
         } else if (result == 10) {
-          auto *settingsPanel = new SettingsPanel(processor);
+          if (safeThis->settingsDialog != nullptr) {
+            safeThis->settingsDialog->toFront(true);
+            return;
+          }
+          auto *settingsPanel = new SettingsPanel(safeThis->processor);
           settingsPanel->setSize(450, 500);
           juce::DialogWindow::LaunchOptions opts;
           opts.dialogTitle = "Settings";
@@ -516,7 +551,10 @@ void PatchBrowserPanel::showMenu() {
           opts.escapeKeyTriggersCloseButton = true;
           opts.useNativeTitleBar = true;
           opts.resizable = false;
-          opts.launchAsync();
+          safeThis->settingsDialog = opts.launchAsync();
+          if (safeThis->settingsDialog != nullptr) {
+            safeThis->settingsDialog->setLookAndFeel(&safeThis->getLookAndFeel());
+          }
         }
       });
 }

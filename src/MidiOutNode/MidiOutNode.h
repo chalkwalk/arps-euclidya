@@ -165,8 +165,12 @@ class MidiOutNode : public GraphNode {
   void saveNodeState(juce::XmlElement *xml) override;
   void loadNodeState(juce::XmlElement *xml) override;
 
-  int getPatternIndex() const { return visualPatternIndex; }
-  int getRhythmIndex() const { return visualRhythmIndex; }
+  int getPatternIndex() const {
+    return visualPatternIndex.load(std::memory_order_relaxed);
+  }
+  int getRhythmIndex() const {
+    return visualRhythmIndex.load(std::memory_order_relaxed);
+  }
 
   std::vector<bool> getPattern() const;
   std::vector<bool> getRhythm() const;
@@ -223,11 +227,24 @@ class MidiOutNode : public GraphNode {
   // Microtonality: set by PluginProcessor; nullptr = 12-TET (no pitch bend).
   // Pointer is non-owning; the TuningTable is owned by PluginProcessor.
   void setActiveTuning(const TuningTable* t) {
-    activeTuning = t;
-    mptAllocator.reset();
+    if (activeTuning != t) {
+      activeTuning = t;
+      mptAllocator.reset();
+    }
   }
   const TuningTable* activeTuning = nullptr;
   MicrotoneChannelAllocator mptAllocator;
+
+  // Stuck-note prevention helpers for patch load, deletion, and bypass.
+  std::vector<NoteInfo> drainPlayingNotes();
+  void flushAndSilence(NoteEventCollector &collector);
+
+  // Thread-safe CC lane snapshot and mutators for UI.
+  std::vector<CCLaneState> getCCLanesSnapshot() const;
+  void setCCLaneAnchor(int ccNumber, float val);
+  void setCCLaneHoldOnRest(int ccNumber, bool hold);
+  void setCCLaneSlew(int ccNumber, float slew);
+  void setCCLaneName(int ccNumber, const juce::String &name);
 
   // MPE gesture → playback mapping matrix.
   // Each field is a bipolar intensity (-1..+1) for one of the three MPE axes:
@@ -303,10 +320,16 @@ class MidiOutNode : public GraphNode {
   std::atomic<bool> lastTickPlayedNote{false};
 
   // CC lane registry: one entry per unique CC# connected to input port 1.
-  // Structural mutations (add/remove) happen on the audio thread in process().
+  // Access under ccLanesLock (or via snapshot/mutator helpers).
+  mutable juce::SpinLock ccLanesLock;
   std::vector<CCLaneState> ccLanes;
 
  private:
+  void fireSingleNote(NoteEventCollector &collector, int numSamples,
+                      int noteNumber, float velocity, int32_t noteID,
+                      float totalPitchBend, float pressure, float timbre,
+                      bool passExpr, bool emitTuning, bool usePerNoteChannels,
+                      int sampleOffset, int duration, bool isFlexGate);
   void flushPlayingNotes(NoteEventCollector &collector, int numSamples);
   void flushPendingNoteOns(NoteEventCollector &collector, int numSamples);
   void flushCCSlew(NoteEventCollector &collector, int numSamples);
@@ -317,8 +340,8 @@ class MidiOutNode : public GraphNode {
   int sequenceIndex = 0;
   int patternIndex = 0;
   int rhythmIndex = 0;
-  int visualPatternIndex = 0;
-  int visualRhythmIndex = 0;
+  std::atomic<int> visualPatternIndex{0};
+  std::atomic<int> visualRhythmIndex{0};
   int ccIndex = 0;
 
   NoteSequence previousSequence;

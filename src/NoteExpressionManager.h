@@ -3,6 +3,7 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 
@@ -16,9 +17,9 @@ class NoteExpressionManager : private juce::MPEInstrument::Listener {
   void processMidi(juce::MidiBuffer &midiMessages);
   void handleMidiMessage(const juce::MidiMessage &message);
 
-  // Note: CLAP events generally use 0-based indexing for channels. This class
-  // standardizes internally on 1-based channels. When calling these methods
-  // from a 0-based source (like CLAP), you MUST add 1 to the channel argument.
+  // Note: CLAP events use 0-based indexing for channels (0..15). This class
+  // converts them internally to 1-based MIDI channels (1..16) by adding 1.
+  // Callers should pass 0-based channels directly.
   void handleNoteOn(int channel, int noteNumber, float velocity,
                     int32_t noteID = -1);
   void handleNoteOff(int channel, int noteNumber, float velocity,
@@ -41,9 +42,11 @@ class NoteExpressionManager : private juce::MPEInstrument::Listener {
   bool isLegacyModeEnabled() const;
 
   void setIgnoreMpeMasterPressure(bool shouldIgnore) {
-    ignoreMpeMasterPressure = shouldIgnore;
+    ignoreMpeMasterPressure.store(shouldIgnore, std::memory_order_relaxed);
   }
-  bool getIgnoreMpeMasterPressure() const { return ignoreMpeMasterPressure; }
+  bool getIgnoreMpeMasterPressure() const {
+    return ignoreMpeMasterPressure.load(std::memory_order_relaxed);
+  }
 
   // Call once per audio buffer in CLAP mode to keep smoothedPressure current.
   // In MIDI mode this is driven automatically by processMidi().
@@ -77,6 +80,7 @@ class NoteExpressionManager : private juce::MPEInstrument::Listener {
   std::array<int, 17> channelToSourceChannel{0};
   std::map<std::pair<int, int>, int32_t> noteIDMap;
   std::array<bool, 17> channelInUse{false};
+  int nextStealChannel = 2;
 
-  bool ignoreMpeMasterPressure = false;
+  std::atomic<bool> ignoreMpeMasterPressure{false};
 };

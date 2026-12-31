@@ -41,9 +41,10 @@ void SplitNode::process() {
       break;
     }
     case 2: {  // Percentage
-      size_t splitAt =
-          std::max((size_t)1, (size_t)std::round((double)seq.size() *
-                                                 (double)splitPercent / 100.0));
+      const int pct = std::clamp(splitPercent, 1, 99);
+      size_t splitAt = std::max(
+          (size_t)1,
+          (size_t)std::round((double)seq.size() * (double)pct / 100.0));
       splitAt = std::min(splitAt, seq.size());
       for (size_t i = 0; i < seq.size(); ++i) {
         if (i < splitAt) {
@@ -95,8 +96,8 @@ void SplitNode::saveNodeState(juce::XmlElement *xml) {
 
 void SplitNode::loadNodeState(juce::XmlElement *xml) {
   if (xml) {
-    splitMode = xml->getIntAttribute("splitMode", 0);
-    splitPercent = xml->getIntAttribute("splitPercent", 50);
+    splitMode = std::clamp(xml->getIntAttribute("splitMode", 0), 0, 4);
+    splitPercent = std::clamp(xml->getIntAttribute("splitPercent", 50), 1, 99);
     loadMacroBindings(xml);
   }
 }

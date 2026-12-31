@@ -22,6 +22,8 @@ ArpsEuclidyaProcessor::ArpsEuclidyaProcessor()
         apvts.getRawParameterValue("macro_" + juce::String(i + 1));
     macroParams[(size_t)i] = dynamic_cast<MacroParameter *>(
         apvts.getParameter("macro_" + juce::String(i + 1)));
+    pendingLearnedMacroValues[(size_t)i].store(-1.0f,
+                                               std::memory_order_relaxed);
     apvts.addParameterListener("macro_" + juce::String(i + 1), this);
   }
 
@@ -133,9 +135,18 @@ void ArpsEuclidyaProcessor::changeProgramName(int index,
 void ArpsEuclidyaProcessor::prepareToPlay(double sampleRate,
                                           int samplesPerBlock) {
   juce::ignoreUnused(sampleRate, samplesPerBlock);
+  outboundClapEvents.reserve(512);
 }
 
-void ArpsEuclidyaProcessor::releaseResources() {}
+void ArpsEuclidyaProcessor::releaseResources() {
+  const juce::ScopedLock sl(graphLock);
+  for (auto *outNode : graphEngine.getMidiOutNodes()) {
+    auto drained = outNode->drainPlayingNotes();
+    orphanedPlayingNotes.insert(orphanedPlayingNotes.end(), drained.begin(),
+                                drained.end());
+  }
+  noteExpressionManager.clearAllNotes();
+}
 
 bool ArpsEuclidyaProcessor::isBusesLayoutSupported(
     const BusesLayout &layouts) const {
@@ -238,10 +249,27 @@ void ArpsEuclidyaProcessor::processBlock(juce::AudioBuffer<float> &buffer,
 
   // Inject UI-generated synthetic notes and extract DAW MIDI to update the
   // on-screen keyboard.
-  // CRITICAL: We set injectToBuffer to false in CLAP mode because we handle
-  // the notes manually and don't want redundant MIDI events on Channel 1.
-  keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples,
-                                      !isClapProtocol);
+  // CRITICAL: In CLAP mode we drain UI keyboard notes into a separate reusable
+  // buffer so they enter NoteExpressionManager without emitting duplicate MIDI.
+  if (isClapProtocol) {
+    keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, false);
+    uiKeyboardBuffer.clear();
+    keyboardState.processNextMidiBuffer(uiKeyboardBuffer, 0, numSamples, true);
+    for (const auto metadata : uiKeyboardBuffer) {
+      const auto msg = metadata.getMessage();
+      if (msg.isNoteOn()) {
+        noteExpressionManager.handleNoteOn(msg.getChannel() - 1,
+                                           msg.getNoteNumber(),
+                                           msg.getFloatVelocity(), -1);
+      } else if (msg.isNoteOff()) {
+        noteExpressionManager.handleNoteOff(msg.getChannel() - 1,
+                                            msg.getNoteNumber(),
+                                            msg.getFloatVelocity(), -1);
+      }
+    }
+  } else {
+    keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, true);
+  }
 
   // Log incoming MIDI
   for (const auto metadata : midiMessages) {
@@ -319,17 +347,21 @@ void ArpsEuclidyaProcessor::processBlock(juce::AudioBuffer<float> &buffer,
       void addNoteExpression(int channel, int noteNumber,
                              NoteExpressionType type, float value,
                              int sampleOffset, int32_t /*noteID*/) override {
-        int ch1 = channel + 1;
+        int ch1 = std::clamp(channel + 1, 1, 16);
         switch (type) {
           case NoteExpressionType::Pressure:
-            buffer.addEvent(juce::MidiMessage::aftertouchChange(
-                                ch1, noteNumber, (int)(value * 127.0f)),
-                            sampleOffset);
+            buffer.addEvent(
+                juce::MidiMessage::aftertouchChange(
+                    ch1, noteNumber,
+                    juce::roundToInt(std::clamp(value, 0.0f, 1.0f) * 127.0f)),
+                sampleOffset);
             break;
           case NoteExpressionType::Brightness:
-            buffer.addEvent(juce::MidiMessage::controllerEvent(
-                                ch1, 74, (int)(value * 127.0f)),
-                            sampleOffset);
+            buffer.addEvent(
+                juce::MidiMessage::controllerEvent(
+                    ch1, 74,
+                    juce::roundToInt(std::clamp(value, 0.0f, 1.0f) * 127.0f)),
+                sampleOffset);
             break;
           case NoteExpressionType::Tuning: {
             // MPE microtuning: Set pitch bend range to ±48 semitones via RPN.
@@ -400,15 +432,26 @@ void ArpsEuclidyaProcessor::processBlock(juce::AudioBuffer<float> &buffer,
     };
 
     outboundClapEvents.clear();
-    std::unique_ptr<NoteEventCollector> collector;
-    if (isClapProtocol) {
-      collector = std::make_unique<ClapEventCollector>(outboundClapEvents);
-    } else {
-      collector = std::make_unique<MidiBufferCollector>(midiMessages);
+    MidiBufferCollector midiCollector(midiMessages);
+    ClapEventCollector clapCollector(outboundClapEvents);
+    NoteEventCollector &collector =
+        isClapProtocol ? static_cast<NoteEventCollector &>(clapCollector)
+                       : static_cast<NoteEventCollector &>(midiCollector);
+
+    // Emit NoteOffs for any notes orphaned by patch load / Undo / node removal.
+    if (!orphanedPlayingNotes.empty()) {
+      for (const auto &pn : orphanedPlayingNotes) {
+        collector.addNoteOff(pn.channel, pn.noteNumber, 0.0f, 0, pn.noteID);
+      }
+      orphanedPlayingNotes.clear();
     }
 
     for (const auto &outNode : graphEngine.getMidiOutNodes()) {
-      outNode->generateOutput(*collector, numSamples, globalNoteIDCounter);
+      if (outNode->bypassed) {
+        outNode->flushAndSilence(collector);
+      } else {
+        outNode->generateOutput(collector, numSamples, globalNoteIDCounter);
+      }
     }
   }
 
@@ -541,7 +584,7 @@ void ArpsEuclidyaProcessor::setActiveTuning(const juce::File &sclFile,
                                             bool rebuildUI) {
   // Reading the bytes is our job: chalkwalk-music parses TEXT, so that it
   // needs no file API and can be tested without a filesystem.
-  activeTuning = chalkwalk::music::parseTuning(
+  TuningTable parsed = chalkwalk::music::parseTuning(
       sclFile.loadFileAsString().toStdString(),
       kbmFile.existsAsFile() ? kbmFile.loadFileAsString().toStdString()
                              : std::string{},
@@ -550,27 +593,32 @@ void ArpsEuclidyaProcessor::setActiveTuning(const juce::File &sclFile,
   // Store relative paths for serialization
   juce::File tuningDir =
       AppSettings::getInstance().getResolvedTuningLibraryDir();
-  activeSclRelPath = sclFile.getRelativePathFrom(tuningDir);
-  activeKbmRelPath = kbmFile.existsAsFile()
-                         ? kbmFile.getRelativePathFrom(tuningDir)
-                         : juce::String();
+  juce::String sclRel = sclFile.getRelativePathFrom(tuningDir);
+  juce::String kbmRel = kbmFile.existsAsFile()
+                            ? kbmFile.getRelativePathFrom(tuningDir)
+                            : juce::String();
 
-  pushTuningToNodes();
+  {
+    const juce::ScopedLock sl(graphLock);
+    activeTuning = std::move(parsed);
+    activeSclRelPath = std::move(sclRel);
+    activeKbmRelPath = std::move(kbmRel);
+    pushTuningToNodes();
+  }
   if (rebuildUI) {
-    if (auto *editor = getEditor()) {
-      editor->rebuildCanvas();
-    }
+    editorNeedsRebuild.store(true, std::memory_order_release);
   }
 }
 
 void ArpsEuclidyaProcessor::clearActiveTuning() {
-  activeTuning = TuningTable{};
-  activeSclRelPath.clear();
-  activeKbmRelPath.clear();
-  pushTuningToNodes();
-  if (auto *editor = getEditor()) {
-    editor->rebuildCanvas();
+  {
+    const juce::ScopedLock sl(graphLock);
+    activeTuning = TuningTable{};
+    activeSclRelPath.clear();
+    activeKbmRelPath.clear();
+    pushTuningToNodes();
   }
+  editorNeedsRebuild.store(true, std::memory_order_release);
 }
 
 bool ArpsEuclidyaProcessor::savePatch(const juce::File &file) {
@@ -643,28 +691,35 @@ void ArpsEuclidyaProcessor::loadFromXml(juce::XmlElement *xmlState) {
   // Restore Tuning first so nodes load with the correct tuning active
   restoreTuningFromXml(xmlState);
 
-  // Restore Graph State
+  // Restore Graph State (never call updateHostDisplay or rebuildCanvas under graphLock)
   auto *graphXml = xmlState->getChildByName("Graph");
   if (graphXml != nullptr) {
-    const juce::ScopedLock sl(graphLock);
-    graphEngine.loadState(graphXml, noteExpressionManager, clockManager,
-                          macros);
+    {
+      const juce::ScopedLock sl(graphLock);
+      // Harvest any sounding notes before graphEngine.loadState clears nodes.
+      for (auto *outNode : graphEngine.getMidiOutNodes()) {
+        auto drained = outNode->drainPlayingNotes();
+        orphanedPlayingNotes.insert(orphanedPlayingNotes.end(), drained.begin(),
+                                    drained.end());
+      }
 
-    // Propagate current bipolar flags to all loaded nodes
-    uint32_t bipolarMask = computeBipolarMask();
-    for (const auto &node : graphEngine.getNodes()) {
-      node->macroBipolarMask.store(bipolarMask, std::memory_order_relaxed);
-      node->onMappingChanged = [this]() { updateMacroNames(); };
+      graphEngine.loadState(graphXml, noteExpressionManager, clockManager,
+                            macros);
+
+      // Propagate current bipolar flags to all loaded nodes
+      uint32_t bipolarMask = computeBipolarMask();
+      for (const auto &node : graphEngine.getNodes()) {
+        node->macroBipolarMask.store(bipolarMask, std::memory_order_relaxed);
+        node->onMappingChanged = [this]() { updateMacroNames(); };
+      }
+
+      // Push tuning to freshly loaded nodes (QuantizerNode preserves inline custom masks)
+      pushTuningToNodes();
     }
+
     updateMacroNames();
-
-    // Push tuning to freshly loaded nodes and rebuild UI with correct scale
-    // lists
-    pushTuningToNodes();
-
-    if (auto *editor = getEditor()) {
-      editor->rebuildCanvas();
-    }
+    editorNeedsRebuild.store(true, std::memory_order_release);
+    editorNeedsPatchRefresh.store(true, std::memory_order_release);
   }
 
   // Restore Metadata
@@ -780,24 +835,35 @@ std::unique_ptr<juce::XmlElement> ArpsEuclidyaProcessor::captureState() {
   return xmlRoot;
 }
 
+void ArpsEuclidyaProcessor::addNodeInternal(
+    const std::shared_ptr<GraphNode> &node) {
+  node->onMappingChanged = [this]() { updateMacroNames(); };
+  node->macroBipolarMask.store(computeBipolarMask(), std::memory_order_relaxed);
+  graphEngine.addNode(node);
+
+  const TuningTable *ptr = activeTuning.isIdentity() ? nullptr : &activeTuning;
+  if (auto *qn = dynamic_cast<QuantizerNode *>(node.get())) {
+    qn->setActiveTuning(ptr);
+  } else if (auto *mo = dynamic_cast<MidiOutNode *>(node.get())) {
+    mo->setActiveTuning(ptr);
+  }
+}
+
+void ArpsEuclidyaProcessor::removeNodeInternal(GraphNode *node) {
+  if (auto *mo = dynamic_cast<MidiOutNode *>(node)) {
+    auto drained = mo->drainPlayingNotes();
+    orphanedPlayingNotes.insert(orphanedPlayingNotes.end(), drained.begin(),
+                                drained.end());
+  }
+  graphEngine.removeNode(node);
+}
+
 void ArpsEuclidyaProcessor::addNode(const std::shared_ptr<GraphNode> &node) {
   performGraphMutation([this, node]() {
     const juce::ScopedLock sl(graphLock);
-    node->onMappingChanged = [this]() { updateMacroNames(); };
-
-    node->macroBipolarMask.store(computeBipolarMask(),
-                                 std::memory_order_relaxed);
-
-    graphEngine.addNode(node);
-    updateMacroNames();
-
-    // Push current tuning to a newly added QuantizerNode
-    if (auto *qn = dynamic_cast<QuantizerNode *>(node.get())) {
-      const TuningTable *ptr =
-          activeTuning.isIdentity() ? nullptr : &activeTuning;
-      qn->setActiveTuning(ptr);
-    }
+    addNodeInternal(node);
   });
+  updateMacroNames();
 }
 
 void ArpsEuclidyaProcessor::toggleMacroBipolar(int index) {
@@ -807,14 +873,17 @@ void ArpsEuclidyaProcessor::toggleMacroBipolar(int index) {
   bool isBipolar = macroParams[(size_t)index]->isBipolar();
   uint32_t bit = 1u << index;
 
-  const juce::ScopedLock sl(graphLock);
-  for (const auto &node : graphEngine.getNodes()) {
-    if (isBipolar)
-      node->macroBipolarMask.fetch_or(bit, std::memory_order_relaxed);
-    else
-      node->macroBipolarMask.fetch_and(~bit, std::memory_order_relaxed);
+  {
+    const juce::ScopedLock sl(graphLock);
+    for (const auto &node : graphEngine.getNodes()) {
+      if (isBipolar)
+        node->macroBipolarMask.fetch_or(bit, std::memory_order_relaxed);
+      else
+        node->macroBipolarMask.fetch_and(~bit, std::memory_order_relaxed);
+    }
   }
   macrosDirty.store(true);
+  graphNeedsRecalculate.store(true, std::memory_order_release);
 }
 
 bool ArpsEuclidyaProcessor::getMacroBipolar(int index) const {
@@ -826,25 +895,29 @@ bool ArpsEuclidyaProcessor::getMacroBipolar(int index) const {
 void ArpsEuclidyaProcessor::removeNode(GraphNode *node) {
   performGraphMutation([this, node]() {
     const juce::ScopedLock sl(graphLock);
-    graphEngine.removeNode(node);
-    updateMacroNames();
+    removeNodeInternal(node);
   });
+  updateMacroNames();
 }
 
 void ArpsEuclidyaProcessor::updateMacroNames() {
-  // Count how many parameters map to each macro index (0-31)
+  // Count how many parameters map to each macro index (0-31) under lock,
+  // then release graphLock before calling updateHostDisplay().
   std::array<int, 32> mappingCount = {};
   std::array<juce::String, 32> mappingNames;
 
-  const auto &nodes = graphEngine.getNodes();
-  for (const auto &node : nodes) {
-    for (auto *param : node->getMacroParams()) {
-      for (const auto &binding : param->bindings) {
-        int idx = binding.macroIndex;
-        if (idx >= 0 && idx < 32) {
-          mappingCount[(size_t)idx]++;
-          if (mappingCount[(size_t)idx] == 1) {
-            mappingNames[(size_t)idx] = param->name;
+  {
+    const juce::ScopedLock sl(graphLock);
+    const auto &nodes = graphEngine.getNodes();
+    for (const auto &node : nodes) {
+      for (auto *param : node->getMacroParams()) {
+        for (const auto &binding : param->bindings) {
+          int idx = binding.macroIndex;
+          if (idx >= 0 && idx < 32) {
+            mappingCount[(size_t)idx]++;
+            if (mappingCount[(size_t)idx] == 1) {
+              mappingNames[(size_t)idx] = param->name;
+            }
           }
         }
       }
@@ -1113,8 +1186,10 @@ bool ArpsEuclidyaProcessor::interceptMacroCCMessage(
 
   // MIDI learn: capture this CC to the armed macro.
   if (learnIdx >= 0 && macroParams[(size_t)learnIdx] != nullptr) {
-    macroParams[(size_t)learnIdx]->learnedCC = ccNum;
-    macroParams[(size_t)learnIdx]->learnedChannel = ccCh;
+    macroParams[(size_t)learnIdx]->learnedCC.store(ccNum,
+                                                   std::memory_order_relaxed);
+    macroParams[(size_t)learnIdx]->learnedChannel.store(
+        ccCh, std::memory_order_relaxed);
     learnMacroIndex.store(-1);
     macrosDirty.store(true);
     consumed = true;
@@ -1123,9 +1198,14 @@ bool ArpsEuclidyaProcessor::interceptMacroCCMessage(
   // CC-to-macro routing: drive ALL macros bound to this CC+channel.
   for (int i = 0; i < 32; ++i) {
     auto *mp = macroParams[(size_t)i];
-    if (mp != nullptr && mp->learnedCC == ccNum && mp->learnedChannel == ccCh) {
+    if (mp != nullptr &&
+        mp->learnedCC.load(std::memory_order_relaxed) == ccNum &&
+        mp->learnedChannel.load(std::memory_order_relaxed) == ccCh) {
       const float norm = static_cast<float>(msg.getControllerValue()) / 127.0f;
       macros[(size_t)i]->store(norm, std::memory_order_relaxed);
+      pendingLearnedMacroValues[(size_t)i].store(norm,
+                                                 std::memory_order_relaxed);
+      graphNeedsRecalculate.store(true, std::memory_order_release);
       consumed = true;
     }
   }
@@ -1152,8 +1232,10 @@ void ArpsEuclidyaProcessor::saveMacroLearnedCC(
   for (int i = 0; i < 32; ++i) {
     const auto *mp = macroParams[(size_t)i];
     if (mp != nullptr && mp->hasLearnedCC()) {
-      el->setAttribute("cc" + juce::String(i), mp->learnedCC);
-      el->setAttribute("ch" + juce::String(i), mp->learnedChannel);
+      el->setAttribute("cc" + juce::String(i),
+                       mp->learnedCC.load(std::memory_order_relaxed));
+      el->setAttribute("ch" + juce::String(i),
+                       mp->learnedChannel.load(std::memory_order_relaxed));
     }
   }
 }
@@ -1176,8 +1258,9 @@ void ArpsEuclidyaProcessor::loadMacroLearnedCC(
       const int cc = el->getIntAttribute(ccKey, -1);
       const int ch = el->getIntAttribute("ch" + juce::String(i), 1);
       if (macroParams[(size_t)i] != nullptr && cc >= 0) {
-        macroParams[(size_t)i]->learnedCC = cc;
-        macroParams[(size_t)i]->learnedChannel = ch;
+        macroParams[(size_t)i]->learnedCC.store(cc, std::memory_order_relaxed);
+        macroParams[(size_t)i]->learnedChannel.store(ch,
+                                                     std::memory_order_relaxed);
       }
     }
   }

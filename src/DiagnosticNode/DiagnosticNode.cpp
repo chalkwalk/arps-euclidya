@@ -61,6 +61,8 @@ class DiagnosticNodeCustomComponent : public juce::Component,
     startTimerHz(15);
   }
 
+  ~DiagnosticNodeCustomComponent() override { refreshTimer.stopTimer(); }
+
   void paint(juce::Graphics &g) override {
     g.fillAll(juce::Colour(0xff222222));
   }
@@ -75,7 +77,7 @@ class DiagnosticNodeCustomComponent : public juce::Component,
     juce::ignoreUnused(rowIsSelected);
 
     auto sequence = diagNode.getLatestSequence();
-    if (rowNumber >= (int)sequence.size()) {
+    if (rowNumber < 0 || rowNumber >= (int)sequence.size()) {
       return;
     }
 
@@ -129,8 +131,9 @@ class DiagnosticNodeCustomComponent : public juce::Component,
   static juce::String getNoteName(int noteNumber) {
     static const char *names[] = {"C",  "C#", "D",  "D#", "E",  "F",
                                   "F#", "G",  "G#", "A",  "A#", "B"};
-    int octave = (noteNumber / 12) - 1;
-    return juce::String(names[noteNumber % 12]) + juce::String(octave);
+    int pc = ((noteNumber % 12) + 12) % 12;
+    int octave = (noteNumber - pc) / 12 - 1;
+    return juce::String(names[pc]) + juce::String(octave);
   }
 
   DiagnosticNode &diagNode;
@@ -152,14 +155,16 @@ class DiagnosticNodeCustomComponent : public juce::Component,
 };
 
 void DiagnosticNode::process() {
+  NoteSequence copy;
   auto it = inputSequences.find(0);
   if (it != inputSequences.end()) {
-    latestSequence = it->second;
-    outputSequences[0] = latestSequence;
-  } else {
-    latestSequence = NoteSequence();
-    outputSequences[0] = latestSequence;
+    copy = it->second;
   }
+  {
+    const juce::SpinLock::ScopedLockType sl(seqLock);
+    latestSequence = copy;
+  }
+  outputSequences[0] = std::move(copy);
 
   // Pass down
   auto connIt = connections.find(0);

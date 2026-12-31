@@ -11,15 +11,41 @@ class SequenceNodeEditor : public juce::Component,
                      juce::AudioProcessorValueTreeState & /*apvts*/)
       : seqNode(node) {
     lengthSlider.setRange(1, 16, 1);
+    lengthSlider.defaultValue = 8.0;
+    lengthSlider.macroParamRef = &seqNode.macroSeqLength;
     lengthSlider.setValue(node.seqLength, juce::dontSendNotification);
     lengthSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
     lengthSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 50, 20);
     lengthSlider.onValueChange = [this]() {
-      seqNode.seqLength = (int)lengthSlider.getValue();
+      if (auto *canvas = findParentComponentOfClass<GraphCanvas>()) {
+        const juce::ScopedLock sl(canvas->getGraphLock());
+        seqNode.seqLength = juce::roundToInt(lengthSlider.getValue());
+      } else {
+        seqNode.seqLength = juce::roundToInt(lengthSlider.getValue());
+      }
       if (seqNode.onNodeDirtied) {
         seqNode.onNodeDirtied();
       }
       repaint();
+    };
+    lengthSlider.getNextFreeMacro = [this]() -> int {
+      if (auto *canvas = findParentComponentOfClass<GraphCanvas>()) {
+        return canvas->getNextFreeMacro();
+      }
+      return -1;
+    };
+    lengthSlider.onMappingChanged = [this]() {
+      if (seqNode.onMappingChanged) {
+        seqNode.onMappingChanged();
+      }
+    };
+    lengthSlider.onBindingChanged = [this]() {
+      if (seqNode.onNodeDirtied) {
+        seqNode.onNodeDirtied();
+      }
+      if (auto *canvas = findParentComponentOfClass<GraphCanvas>()) {
+        canvas->rebuild();
+      }
     };
     addAndMakeVisible(lengthSlider);
 
@@ -27,41 +53,45 @@ class SequenceNodeEditor : public juce::Component,
     lengthLabel.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(lengthLabel);
 
-    lengthSlider.onRightClick = [this, &node]() {
+    lengthSlider.onRightClick = [this]() {
       GraphCanvas *canvasPtr = findParentComponentOfClass<GraphCanvas>();
       if (canvasPtr == nullptr) {
         return;
       }
 
       juce::PopupMenu menu;
-      if (node.macroSeqLength.bindings.empty()) {
+      if (seqNode.macroSeqLength.bindings.empty()) {
         menu.addItem(1, "No macro bindings", false, false);
       } else {
-        for (const auto &b : node.macroSeqLength.bindings) {
+        for (const auto &b : seqNode.macroSeqLength.bindings) {
           menu.addItem(b.macroIndex + 2,
                        "Remove: Macro " + juce::String(b.macroIndex + 1));
         }
       }
       auto options = juce::PopupMenu::Options().withTargetScreenArea(
           lengthSlider.getScreenBounds());
-      menu.showMenuAsync(options, [&node, canvasPtr](int result) {
-        if (result < 2) {
+      juce::Component::SafePointer<SequenceNodeEditor> safeThis(this);
+      juce::Component::SafePointer<GraphCanvas> safeCanvas(canvasPtr);
+      menu.showMenuAsync(options, [safeThis, safeCanvas](int result) {
+        if (result < 2 || safeThis == nullptr || safeCanvas == nullptr) {
           return;
         }
         int macroIndex = result - 2;
-        canvasPtr->performMutation([&node, macroIndex]() {
-          auto &bindings = node.macroSeqLength.bindings;
+        SequenceNode &n = safeThis->seqNode;
+        safeCanvas->performMutation([&n, safeCanvas, macroIndex]() {
+          const juce::ScopedLock sl(safeCanvas->getGraphLock());
+          auto &bindings = n.macroSeqLength.bindings;
           bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
                                         [macroIndex](const MacroBinding &b) {
                                           return b.macroIndex == macroIndex;
                                         }),
                          bindings.end());
-          node.parameterChanged();
-          if (node.onMappingChanged) {
-            node.onMappingChanged();
+          n.parameterChanged();
+          if (n.onMappingChanged) {
+            n.onMappingChanged();
           }
         });
-        canvasPtr->rebuild();
+        safeCanvas->rebuild();
       });
     };
 
@@ -162,6 +192,9 @@ class SequenceNodeEditor : public juce::Component,
 
     int cellW = b.getWidth() / 16;
     int cellH = b.getHeight() / visibleRows;
+    if (cellW <= 0 || cellH <= 0) {
+      return;
+    }
     int c = (e.x - b.getX()) / cellW;
     int i = (e.y - b.getY()) / cellH;
 

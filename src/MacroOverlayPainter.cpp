@@ -11,7 +11,8 @@ void paint(juce::Graphics &g, GraphNode *node,
            int highlightedMacro) {
   // Always draw intensity arcs for existing bindings, regardless of selection
   for (const auto &info : sliderInfos) {
-    if (info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
+    if (info.slider == nullptr || !info.slider->isVisible() ||
+        info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
       continue;
     }
 
@@ -34,6 +35,9 @@ void paint(juce::Graphics &g, GraphNode *node,
 
     int ringIndex = 0;
     for (const auto &binding : info.macroParamRef->bindings) {
+      if (binding.macroIndex < 0 || binding.macroIndex >= 32) {
+        continue;
+      }
       float absIntensity = std::abs(binding.intensity);
       if (absIntensity < 0.001f) {
         continue;
@@ -118,7 +122,8 @@ void paint(juce::Graphics &g, GraphNode *node,
 
   // Button binding indicators
   for (const auto &info : buttonInfos) {
-    if (info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
+    if (info.button == nullptr || !info.button->isVisible() ||
+        info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
       continue;
     }
 
@@ -177,7 +182,8 @@ void paint(juce::Graphics &g, GraphNode *node,
 
   // ComboBox binding indicators
   for (const auto &info : comboInfos) {
-    if (info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
+    if (info.combo == nullptr || !info.combo->isVisible() ||
+        info.macroParamRef == nullptr || info.macroParamRef->bindings.empty()) {
       continue;
     }
 
@@ -196,7 +202,8 @@ void paint(juce::Graphics &g, GraphNode *node,
   // Palette hover: bright white ring around controls bound to the hovered macro
   if (highlightedMacro != -1) {
     for (const auto &info : sliderInfos) {
-      if (info.macroParamRef == nullptr)
+      if (info.slider == nullptr || !info.slider->isVisible() ||
+          info.macroParamRef == nullptr)
         continue;
       bool bound = std::any_of(info.macroParamRef->bindings.begin(),
                                info.macroParamRef->bindings.end(),
@@ -213,7 +220,8 @@ void paint(juce::Graphics &g, GraphNode *node,
       }
     }
     for (const auto &info : buttonInfos) {
-      if (info.macroParamRef == nullptr)
+      if (info.button == nullptr || !info.button->isVisible() ||
+          info.macroParamRef == nullptr)
         continue;
       bool bound = std::any_of(info.macroParamRef->bindings.begin(),
                                info.macroParamRef->bindings.end(),
@@ -227,7 +235,8 @@ void paint(juce::Graphics &g, GraphNode *node,
       }
     }
     for (const auto &info : comboInfos) {
-      if (info.macroParamRef == nullptr)
+      if (info.combo == nullptr || !info.combo->isVisible() ||
+          info.macroParamRef == nullptr)
         continue;
       bool bound = std::any_of(info.macroParamRef->bindings.begin(),
                                info.macroParamRef->bindings.end(),
@@ -251,6 +260,9 @@ void paint(juce::Graphics &g, GraphNode *node,
   auto colour = getMacroColour(macroIdx);
 
   for (const auto &info : sliderInfos) {
+    if (info.slider == nullptr || !info.slider->isVisible()) {
+      continue;
+    }
     bool alreadyBound = false;
     if (info.macroParamRef != nullptr) {
       for (const auto &b : info.macroParamRef->bindings) {
@@ -274,6 +286,10 @@ void paint(juce::Graphics &g, GraphNode *node,
   }
 
   for (const auto &info : buttonInfos) {
+    if (info.button == nullptr || !info.button->isVisible() ||
+        info.macroParamRef == nullptr) {
+      continue;
+    }
     bool alreadyBound = false;
     for (const auto &b : info.macroParamRef->bindings) {
       if (b.macroIndex == macroIdx) {
@@ -289,6 +305,10 @@ void paint(juce::Graphics &g, GraphNode *node,
   }
 
   for (const auto &info : comboInfos) {
+    if (info.combo == nullptr || !info.combo->isVisible() ||
+        info.macroParamRef == nullptr) {
+      continue;
+    }
     bool alreadyBound = false;
     for (const auto &b : info.macroParamRef->bindings) {
       if (b.macroIndex == macroIdx) {

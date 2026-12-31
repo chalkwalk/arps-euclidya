@@ -2,7 +2,6 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <juce_opengl/juce_opengl.h>
 
 #include "ArpsLookAndFeel.h"
 #include "GraphCanvas.h"
@@ -35,6 +34,9 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
   std::vector<int> highlightedMacros;
 
   ArpsEuclidyaProcessor &audioProcessor;
+
+  // Declared before all child components so it outlives them during destruction.
+  ArpsLookAndFeel lookAndFeel;
 
   // Library panel
   ModuleLibraryPanel libraryPanel;
@@ -78,12 +80,19 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
         menu.addItem(1, "Clear all bindings for Macro " +
                             juce::String(macroIndex + 1));
         menu.addItem(2, "Clear learned CC",
-                     learnedCCPtr != nullptr && *learnedCCPtr >= 0);
+                     learnedCCPtr != nullptr &&
+                         learnedCCPtr->load(std::memory_order_relaxed) >= 0);
+        juce::Component::SafePointer<MacroControl> safeThis(this);
         menu.showMenuAsync(
             juce::PopupMenu::Options().withTargetComponent(this),
-            [this](int result) {
-              if (result == 1 && onClearMacro) { onClearMacro(); }
-              if (result == 2 && onClearLearnedCC) { onClearLearnedCC(); }
+            [safeThis](int result) {
+              if (safeThis == nullptr) return;
+              if (result == 1 && safeThis->onClearMacro) {
+                safeThis->onClearMacro();
+              }
+              if (result == 2 && safeThis->onClearLearnedCC) {
+                safeThis->onClearLearnedCC();
+              }
             });
       }
     }
@@ -173,10 +182,13 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
       }
 
       // Learned-CC indicator: small "CC#" label bottom-left
-      if (learnedCCPtr != nullptr && *learnedCCPtr >= 0) {
+      const int ccVal = (learnedCCPtr != nullptr)
+                            ? learnedCCPtr->load(std::memory_order_relaxed)
+                            : -1;
+      if (ccVal >= 0) {
         g.setColour(juce::Colour(0xffffaa00).withAlpha(0.8f));
         g.setFont(juce::FontOptions(7.0f));
-        g.drawText("CC" + juce::String(*learnedCCPtr),
+        g.drawText("CC" + juce::String(ccVal),
                    getLocalBounds().removeFromBottom(10).removeFromLeft(24),
                    juce::Justification::centred, false);
       }
@@ -232,7 +244,7 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
     const std::vector<int> *highlightedMacrosPtr = nullptr;
     MacroParameter *macroParamPtr = nullptr;
     const std::atomic<int> *learnMacroIndexPtr = nullptr;
-    const int *learnedCCPtr = nullptr;
+    const std::atomic<int> *learnedCCPtr = nullptr;
     std::function<void(int)> onClicked;
     std::function<void(int)> onToggleBipolar;
     std::function<void()> onClearMacro;
@@ -245,8 +257,6 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
   juce::OwnedArray<MacroControl> macroControls;
   juce::OwnedArray<juce::AudioProcessorValueTreeState::SliderAttachment>
       macroAttachments;
-
-  ArpsLookAndFeel lookAndFeel;
 
   class LatchingKeyboardComponent : public juce::MidiKeyboardComponent {
    public:
@@ -276,8 +286,6 @@ class ArpsEuclidyaEditor : public juce::AudioProcessorEditor,
 
   LatchingKeyboardComponent midiKeyboard;
   juce::TextButton clearNotesButton;
-
-  juce::OpenGLContext openGLContext;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ArpsEuclidyaEditor)
 };

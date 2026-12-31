@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <vector>
 
@@ -141,13 +142,20 @@ class GraphNode {
     auto params = getMacroParams();
     auto *bindingsXml = xml->getChildByName("Bindings");
     if (bindingsXml) {
+      for (auto *p : params) {
+        p->bindings.clear();
+      }
       for (auto *bXml : bindingsXml->getChildIterator()) {
         juce::String pName = bXml->getStringAttribute("param");
         int mIdx = bXml->getIntAttribute("macro", -1);
         double inten = bXml->getDoubleAttribute("intensity", 1.0);
+        if (mIdx < 0 || mIdx >= 32 || !std::isfinite(inten)) {
+          continue;
+        }
+        float clampedInten = std::clamp(static_cast<float>(inten), -2.0f, 2.0f);
         for (auto *p : params) {
-          if (p->name == pName && mIdx != -1) {
-            p->bindings.push_back({mIdx, (float)inten});
+          if (p->name == pName) {
+            p->bindings.push_back({mIdx, clampedInten});
             break;
           }
         }
@@ -180,7 +188,7 @@ class GraphNode {
   // Hook called by NodeBlock when a UI control mapped to this node changes
   virtual void parameterChanged() {}
 
-  bool isDirty = false;
+  std::atomic<bool> isDirty{false};
   std::function<void()> onNodeDirtied;
   std::function<void()> onMappingChanged;
 

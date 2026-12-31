@@ -2,6 +2,8 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <atomic>
+
 // Custom AudioParameterFloat that supports dynamic naming based on macro
 // mappings. Always stays automatable (safe for VST3 hosts that cache metadata).
 class MacroParameter : public juce::AudioParameterFloat {
@@ -17,34 +19,50 @@ class MacroParameter : public juce::AudioParameterFloat {
 
   juce::String getName(int maximumStringLength) const override {
     juce::String name;
-    if (mappingName.isEmpty()) {
-      name = "Macro " + juce::String(index);
-    } else {
-      name = juce::String(index) + " - " + mappingName;
+    {
+      const juce::SpinLock::ScopedLockType sl(nameLock);
+      if (mappingName.isEmpty()) {
+        name = "Macro " + juce::String(index);
+      } else {
+        name = juce::String(index) + " - " + mappingName;
+      }
     }
     return name.substring(0, maximumStringLength);
   }
 
-  void setMappingName(const juce::String &name) { mappingName = name; }
-  void clearMapping() { mappingName = ""; }
+  void setMappingName(const juce::String &name) {
+    const juce::SpinLock::ScopedLockType sl(nameLock);
+    mappingName = name;
+  }
+  void clearMapping() {
+    const juce::SpinLock::ScopedLockType sl(nameLock);
+    mappingName = "";
+  }
 
-  bool isMapped() const { return mappingName.isNotEmpty(); }
+  bool isMapped() const {
+    const juce::SpinLock::ScopedLockType sl(nameLock);
+    return mappingName.isNotEmpty();
+  }
 
   int getMacroIndex() const { return index; }
 
-  void toggleBipolar() { bipolar = !bipolar; }
-  void setBipolar(bool b) { bipolar = b; }
-  bool isBipolar() const { return bipolar; }
+  void toggleBipolar() { bipolar.store(!bipolar.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+  void setBipolar(bool b) { bipolar.store(b, std::memory_order_relaxed); }
+  bool isBipolar() const { return bipolar.load(std::memory_order_relaxed); }
 
   // MIDI learn: CC source for this macro. -1 = none.
-  int learnedCC = -1;
-  int learnedChannel = -1;
+  std::atomic<int> learnedCC{-1};
+  std::atomic<int> learnedChannel{-1};
 
-  bool hasLearnedCC() const { return learnedCC >= 0; }
-  void clearLearnedCC() { learnedCC = -1; learnedChannel = -1; }
+  bool hasLearnedCC() const { return learnedCC.load(std::memory_order_relaxed) >= 0; }
+  void clearLearnedCC() {
+    learnedCC.store(-1, std::memory_order_relaxed);
+    learnedChannel.store(-1, std::memory_order_relaxed);
+  }
 
  private:
   int index;
+  mutable juce::SpinLock nameLock;
   juce::String mappingName;
-  bool bipolar = false;
+  std::atomic<bool> bipolar{false};
 };

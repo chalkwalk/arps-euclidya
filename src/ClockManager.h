@@ -18,8 +18,10 @@ class ClockManager {
   bool isTick() const;
 
   // Access current BPM
-  double getBPM() const { return currentBPM; }
-  void setBPM(double bpm) { currentBPM = juce::jlimit(20.0, 300.0, bpm); }
+  double getBPM() const { return currentBPM.load(std::memory_order_relaxed); }
+  void setBPM(double bpm) {
+    currentBPM.store(juce::jlimit(20.0, 300.0, bpm), std::memory_order_relaxed);
+  }
 
   // A cumulative PPQ counter that always increments, regardless of host state.
   // When host is playing, mirrors host PPQ. When stopped, synthesizes PPQ
@@ -30,7 +32,8 @@ class ClockManager {
   bool isHostPlaying() const { return hostPlaying; }
   double getSamplesPerPpq() const {
     if (lastSampleRate > 0) {
-      return (lastSampleRate * 60.0) / currentBPM;
+      return (lastSampleRate * 60.0) /
+             currentBPM.load(std::memory_order_relaxed);
     }
     return 1.0;
   }
@@ -48,7 +51,7 @@ class ClockManager {
   bool isStandaloneRunning() const { return standaloneRunning.load(); }
   void resetPhase() {
     transportPpq.store(0.0);
-    lastPpqPosition = -1.0;
+    phaseResetRequested.store(true, std::memory_order_release);
     // cumulativePpq deliberately NOT zeroed: the free-run timeline keeps
     // continuity while stopped; it re-mirrors transportPpq on the next
     // playing block (MidiOutNode handles the resulting PPQ jump).
@@ -75,7 +78,8 @@ class ClockManager {
   bool hasLoopRange() const { return loopRangeDefined.load(); }
 
  private:
-  double currentBPM = 120.0;
+  std::atomic<double> currentBPM{120.0};
+  std::atomic<bool> phaseResetRequested{false};
   bool tickFlag = false;
   bool hostPlaying = false;
   std::atomic<bool> standaloneRunning{false};

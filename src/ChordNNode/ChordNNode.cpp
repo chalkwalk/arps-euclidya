@@ -74,9 +74,14 @@ void ChordNNode::process() {
     size_t n = std::min((size_t)actualNValue, uniqueNotes.size());
     NoteSequence sortedSeq;
 
-    // 3. Generate N-note combinations from the flat unique pool
+    // 3. Generate N-note combinations from the flat unique pool (capped to
+    // prevent combinatorial explosion / OOM on large upstream pools).
+    constexpr size_t kMaxChordNSteps = 4096;
     if (n > 0 && n <= uniqueNotes.size()) {
       auto cmb = [&](auto &self, EventStep cur, size_t sI) -> void {
+        if (sortedSeq.size() >= kMaxChordNSteps) {
+          return;
+        }
         if (cur.size() == n) {
           sortedSeq.push_back(std::move(cur));
           return;
@@ -85,6 +90,9 @@ void ChordNNode::process() {
           return;
         }
         for (size_t i = sI; i < uniqueNotes.size(); ++i) {
+          if (sortedSeq.size() >= kMaxChordNSteps) {
+            break;
+          }
           if (cur.size() + (uniqueNotes.size() - i) < n) {
             break;
           }

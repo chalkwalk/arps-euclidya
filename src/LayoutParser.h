@@ -2,14 +2,32 @@
 
 #include <juce_core/juce_core.h>
 
+#include <mutex>
+#include <unordered_map>
+
 #include "NodeLayout.h"
 
 class LayoutParser {
  public:
   /// Parse a NodeLayout from a JSON byte buffer (e.g. BinaryData).
+  /// Cached by pointer identity because BinaryData buffers are static ROM arrays.
   /// Runtime pointers (valueRef, macroParamRef) are left null;
   /// the caller must bind them after parsing.
   static NodeLayout parseFromJSON(const char *data, int size) {
+    if (data == nullptr || size <= 0) {
+      return {};
+    }
+
+    static std::mutex cacheMutex;
+    static std::unordered_map<const char *, NodeLayout> cache;
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      auto it = cache.find(data);
+      if (it != cache.end()) {
+        return it->second;
+      }
+    }
+
     NodeLayout layout;
 
     auto jsonStr = juce::String::fromUTF8(data, size);
@@ -22,8 +40,10 @@ class LayoutParser {
     if (obj == nullptr)
       return layout;
 
-    layout.gridWidth = obj->getProperty("gridWidth");
-    layout.gridHeight = obj->getProperty("gridHeight");
+    if (obj->hasProperty("gridWidth"))
+      layout.gridWidth = obj->getProperty("gridWidth");
+    if (obj->hasProperty("gridHeight"))
+      layout.gridHeight = obj->getProperty("gridHeight");
 
     // Unfold extents (per-direction; defaults to 1 if absent)
     if (obj->hasProperty("unfoldExtents")) {
@@ -71,6 +91,10 @@ class LayoutParser {
       }
     }
 
+    {
+      std::lock_guard<std::mutex> lock(cacheMutex);
+      cache.emplace(data, layout);
+    }
     return layout;
   }
 

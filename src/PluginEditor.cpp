@@ -10,8 +10,8 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
       tuningPanel(p, tuningLibrary),
       midiKeyboard(p.keyboardState,
                    juce::MidiKeyboardComponent::horizontalKeyboard) {
-  // Apply custom Neon styling entirely
-  juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+  // Apply custom Neon styling scoped to this editor instance (multi-instance safe)
+  setLookAndFeel(&lookAndFeel);
 
   // Setup Macros
   addAndMakeVisible(macroBar);
@@ -144,22 +144,27 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
       }
       // Defer mutation+rebuild: we're called from mouseDown and rebuild()
       // destroys the control that fired this callback.
-      juce::MessageManager::callAsync([this, mp, macroIdx]() {
-        graphCanvas->performMutation([this, mp, macroIdx]() {
-          mp->bindings.push_back({macroIdx, 1.0f});
-          for (const auto &node : audioProcessor.graphEngine.getNodes()) {
+      juce::Component::SafePointer<ArpsEuclidyaEditor> safeThis(this);
+      juce::MessageManager::callAsync([safeThis, mp, macroIdx]() {
+        if (safeThis == nullptr || safeThis->graphCanvas == nullptr) {
+          return;
+        }
+        auto *editor = safeThis.getComponent();
+        editor->audioProcessor.performGraphMutation([editor, mp, macroIdx]() {
+          const juce::ScopedLock sl(editor->audioProcessor.graphLock);
+          for (const auto &node : editor->audioProcessor.graphEngine.getNodes()) {
             for (auto *param : node->getMacroParams()) {
               if (param == mp) {
+                mp->bindings.push_back({macroIdx, 1.0f});
                 node->parameterChanged();
-                if (node->onMappingChanged) {
-                  node->onMappingChanged();
-                }
-                break;
+                editor->audioProcessor.graphNeedsRecalculate.store(true);
+                return;
               }
             }
           }
         });
-        graphCanvas->rebuild();
+        editor->audioProcessor.updateMacroNames();
+        editor->graphCanvas->rebuild();
       });
     }
     setSelectedMacro(macroIdx);
@@ -203,6 +208,7 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
     }
 
     audioProcessor.performGraphMutation([this, oldNode, newType]() {
+      const juce::ScopedLock sl(audioProcessor.graphLock);
       auto newNode = NodeFactory::createNode(
           newType.toStdString(), audioProcessor.noteExpressionManager,
           audioProcessor.clockManager);
@@ -213,16 +219,16 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
         newNode->nodeX = oldNode->nodeX;
         newNode->nodeY = oldNode->nodeY;
 
+        audioProcessor.addNodeInternal(newNode);
+
         // Transfer Inputs
         int inLimit =
             std::min(oldNode->getNumInputPorts(), newNode->getNumInputPorts());
         for (int i = 0; i < inLimit; ++i) {
-          // Find source for oldNode's input i
           for (const auto &n : audioProcessor.graphEngine.getNodes()) {
             for (const auto &[outPort, connVec] : n->getConnections()) {
               for (const auto &conn : connVec) {
                 if (conn.targetNode == oldNode && conn.targetInputPort == i) {
-                  // Transfer to new node
                   audioProcessor.graphEngine.addExplicitConnection(
                       n.get(), outPort, newNode.get(), i);
                 }
@@ -237,18 +243,19 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
         for (int i = 0; i < outLimit; ++i) {
           const auto &conns = oldNode->getConnections();
           if (conns.count(i)) {
-            for (const auto &conn : conns.at(i)) {
+            auto copied = conns.at(i);
+            for (const auto &conn : copied) {
               audioProcessor.graphEngine.addExplicitConnection(
                   newNode.get(), i, conn.targetNode, conn.targetInputPort);
             }
           }
         }
 
-        audioProcessor.removeNode(oldNode);
-        audioProcessor.addNode(newNode);
-        graphCanvas->rebuild();
+        audioProcessor.removeNodeInternal(oldNode);
       }
     });
+    audioProcessor.updateMacroNames();
+    graphCanvas->rebuild();
     if (graphCanvas->onGraphChanged) {
       graphCanvas->onGraphChanged();
     }
@@ -288,14 +295,13 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
     }
   };
 
-  graphCanvas->onTransportToggle = [this]() {
-    // Only toggle for standalone
-    if (juce::PluginHostType::getPluginLoadedAs() ==
-        juce::AudioProcessor::wrapperType_Standalone) {
+  if (juce::PluginHostType::getPluginLoadedAs() ==
+      juce::AudioProcessor::wrapperType_Standalone) {
+    graphCanvas->onTransportToggle = [this]() {
       audioProcessor.clockManager.setPlaying(
           !audioProcessor.clockManager.isStandaloneRunning());
-    }
-  };
+    };
+  }
 
   // Setup MIDI Keyboard and Clear Button
   addAndMakeVisible(midiKeyboard);
@@ -310,7 +316,7 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
   clearNotesButton.onClick = [this]() {
     audioProcessor.keyboardState.allNotesOff(0);
     audioProcessor.noteExpressionManager.clearAllNotes();
-    audioProcessor.graphEngine.recalculate();
+    audioProcessor.graphNeedsRecalculate.store(true, std::memory_order_release);
   };
 
   graphCanvas->rebuild();
@@ -319,17 +325,33 @@ ArpsEuclidyaEditor::ArpsEuclidyaEditor(ArpsEuclidyaProcessor &p)
   setResizeLimits(600, 400, 1920, 1200);
   setSize(900, 700);
 
-  openGLContext.attachTo(*this);
   startTimerHz(30);
 }
 
 ArpsEuclidyaEditor::~ArpsEuclidyaEditor() {
-  openGLContext.detach();
   stopTimer();
-  juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
+  setLookAndFeel(nullptr);
 }
 
 void ArpsEuclidyaEditor::timerCallback() {
+  if (audioProcessor.editorNeedsRebuild.exchange(false,
+                                                   std::memory_order_acquire)) {
+    rebuildCanvas();
+  }
+  if (audioProcessor.editorNeedsPatchRefresh.exchange(
+          false, std::memory_order_acquire)) {
+    patchBrowser.refreshPatchName();
+  }
+
+  // Sync any MIDI-learned CC updates back to APVTS / UI knobs on message thread.
+  for (int i = 0; i < 32; ++i) {
+    const float pendingVal = audioProcessor.pendingLearnedMacroValues[(size_t)i]
+                                 .exchange(-1.0f, std::memory_order_relaxed);
+    if (pendingVal >= 0.0f && audioProcessor.macroParams[(size_t)i] != nullptr) {
+      audioProcessor.macroParams[(size_t)i]->setValueNotifyingHost(pendingVal);
+    }
+  }
+
   // Repaint the macro currently in learn mode each tick for the pulsing ring.
   const int learnIdx = audioProcessor.learnMacroIndex.load();
   if (learnIdx >= 0 && learnIdx < 32) {
@@ -360,6 +382,7 @@ void ArpsEuclidyaEditor::timerCallback() {
 }
 
 void ArpsEuclidyaEditor::paint(juce::Graphics &g) {
+  g.setColour(ArpsLookAndFeel::getBackgroundCharcoal());
   if (isSidebarExpanded) {
     g.fillRect(libraryPanel.getBounds());
   }

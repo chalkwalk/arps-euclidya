@@ -166,6 +166,11 @@ class ArpsEuclidyaProcessor
   void addNode(const std::shared_ptr<GraphNode> &node);
   void removeNode(GraphNode *node);
 
+  // Low-level helpers for callers that already hold graphLock inside a single
+  // performGraphMutation() transaction (e.g. node replacement).
+  void addNodeInternal(const std::shared_ptr<GraphNode> &node);
+  void removeNodeInternal(GraphNode *node);
+
   void performGraphMutation(std::function<void()> mutation);
   std::unique_ptr<juce::XmlElement> captureState();
 
@@ -175,6 +180,11 @@ class ArpsEuclidyaProcessor
   std::atomic<bool> hasLoggedClapProtocol{false};
   std::atomic<int32_t> globalNoteIDCounter{0};
   std::vector<OutboundClapEvent> outboundClapEvents;
+
+  // Deferred UI notifications polled by ArpsEuclidyaEditor::timerCallback()
+  std::atomic<bool> editorNeedsRebuild{false};
+  std::atomic<bool> editorNeedsPatchRefresh{false};
+  std::array<std::atomic<float>, 32> pendingLearnedMacroValues;
 
   void loadFromXml(juce::XmlElement *xmlState);
 
@@ -206,6 +216,13 @@ class ArpsEuclidyaProcessor
   TuningTable activeTuning;
   juce::String activeSclRelPath;
   juce::String activeKbmRelPath;
+
+  // Active notes harvested from removed/replaced MidiOutNodes; drained on the
+  // next audio callback to prevent stuck notes. Guarded by graphLock.
+  std::vector<NoteInfo> orphanedPlayingNotes;
+
+  // Reusable buffer for draining on-screen keyboard events in CLAP mode.
+  juce::MidiBuffer uiKeyboardBuffer;
 
   JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ArpsEuclidyaProcessor)
 };

@@ -105,4 +105,8 @@ class GraphEngine {
 
   // Helper: check if 'target' is reachable from 'source' via connections
   static bool isReachable(GraphNode *from, GraphNode *to);
+
+  // Transitive resolution for Agnostic nodes across connected neighbors
+  GraphNode::PortType resolveNodeAgnosticType(
+      GraphNode *node, std::unordered_set<GraphNode *> &visited) const;
 };

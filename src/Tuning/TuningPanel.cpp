@@ -205,18 +205,21 @@ void TuningPanel::showMenu() {
   menu.addItem(1, "Import .scl...");
   menu.addItem(2, "Clear Tuning");
 
+  juce::Component::SafePointer<TuningPanel> safeThis(this);
   menu.showMenuAsync(
       juce::PopupMenu::Options().withTargetComponent(&menuButton),
-      [this](int result) {
+      [safeThis](int result) {
+        if (safeThis == nullptr) return;
         if (result == 1) {
-          fileChooser = std::make_unique<juce::FileChooser>(
+          safeThis->fileChooser = std::make_unique<juce::FileChooser>(
               "Import Scala Tuning",
               juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
               "*.scl");
-          fileChooser->launchAsync(
+          safeThis->fileChooser->launchAsync(
               juce::FileBrowserComponent::openMode |
                   juce::FileBrowserComponent::canSelectFiles,
-              [this](const juce::FileChooser &fc) {
+              [safeThis](const juce::FileChooser &fc) {
+                if (safeThis == nullptr) return;
                 auto sclFile = fc.getResult();
                 if (!sclFile.existsAsFile()) { return; }
 
@@ -238,17 +241,17 @@ void TuningPanel::showMenu() {
                   kbmFile.copyFileTo(destKbm);
                 }
 
-                library.scan();
-                repopulateCategories();
-                updateList();
+                safeThis->library.scan();
+                safeThis->repopulateCategories();
+                safeThis->updateList();
 
-                processor.setActiveTuning(destScl, destKbm);
-                refreshTuningName();
+                safeThis->processor.setActiveTuning(destScl, destKbm);
+                safeThis->refreshTuningName();
               });
         } else if (result == 2) {
-          processor.clearActiveTuning();
-          currentTuningIndex = -1;
-          refreshTuningName();
+          safeThis->processor.clearActiveTuning();
+          safeThis->currentTuningIndex = -1;
+          safeThis->refreshTuningName();
         }
       });
 }

@@ -17,7 +17,16 @@ class GraphCanvas : public juce::Component,
  public:
   GraphCanvas(GraphEngine &engine, juce::AudioProcessorValueTreeState &apvts,
               juce::CriticalSection &lock);
-  ~GraphCanvas() override = default;
+  ~GraphCanvas() override {
+    stopTimer();
+    removeKeyListener(this);
+  }
+
+  juce::CriticalSection &getGraphLock() const { return graphLock; }
+  int getNextFreeMacro() const {
+    const juce::ScopedLock sl(graphLock);
+    return graphEngine.getNextFreeMacro();
+  }
 
   void undo();
   void redo();
